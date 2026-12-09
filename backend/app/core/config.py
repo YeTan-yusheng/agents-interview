@@ -26,6 +26,7 @@ class Settings(BaseSettings):
     llm_api_key: str  # 必填。缺失启动报错
     llm_base_url: str  # 必填。缺失启动报错
     llm_model: str = "deepseek-r1"
+    llm_fast_model: str = ""
     llm_timeout: int = 120
     llm_max_retries: int = 2
     # 最大轮数

@@ -47,3 +47,23 @@ async def ensure_interview_schema(db_engine: AsyncEngine) -> None:
         for col, ddl in additions:
             if col not in cols:
                 await conn.execute(text(f"ALTER TABLE interviews ADD COLUMN {col} {ddl}"))
+
+        msg_rows = (
+            await conn.execute(
+                text(
+                    "SELECT COLUMN_NAME "
+                    "FROM information_schema.COLUMNS "
+                    "WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'messages'"
+                )
+            )
+        ).scalars().all()
+        msg_cols = {str(c).lower() for c in msg_rows}
+        if msg_cols:
+            msg_additions = [
+                ("round", "VARCHAR(32) NOT NULL DEFAULT ''"),
+                ("is_followup", "TINYINT(1) NOT NULL DEFAULT 0"),
+                ("probe_focus", "VARCHAR(64) NOT NULL DEFAULT ''"),
+            ]
+            for col, ddl in msg_additions:
+                if col not in msg_cols:
+                    await conn.execute(text(f"ALTER TABLE messages ADD COLUMN {col} {ddl}"))

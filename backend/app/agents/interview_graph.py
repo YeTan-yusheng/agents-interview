@@ -3,15 +3,21 @@ from typing import TypedDict
 from langgraph.graph import END, START, StateGraph
 from langchain_core.messages import AIMessage, HumanMessage, SystemMessage
 
-from app.core.config import settings
+from app.agents.director import DirectorAgent
+from app.agents.evaluator import EvaluatorAgent
+from app.agents.interviewer import InterviewerAgent
 from app.core.llm import get_model
-from app.core.prompt_guard import clip, wrap
-from app.core.scenes import get_scene, normalize_difficulty, scene_dimensions, scene_round_meta
+from app.core.prompt_guard import wrap
+from app.core.scenes import get_scene, next_round, scene_dimensions, session_rounds
 from app.exceptions import llmError
 
 logger = logging.getLogger(__name__)
 
-# 面试官
+interviewer_agent = InterviewerAgent()
+evaluator_agent = EvaluatorAgent()
+director_agent = DirectorAgent()
+
+# 保留供外部引用兼容
 SYSTEM_PROMPT = (
     "你是一位资深的技术面试官，正在进行一场多轮技术面试。"
     "根据对话历史和候选人的最新回答继续面试："
@@ -19,7 +25,6 @@ SYSTEM_PROMPT = (
     "只输出面试官的下一句话，不要解释，不要复述候选人的回答。"
 )
 
-# 评分官
 SCORER_PROMPT = (
     "你是一位严格但客观的面试评估官。"
     "根据整场面试对话，给候选人一段 150 字以内的总评："
@@ -36,25 +41,13 @@ def build_interviewer_system_prompt(
     topic: str = "",
     difficulty: str = "standard",
 ) -> str:
-    """按场景与轮次拼装面试官系统提示词，所有外部短字段均做长度裁剪。"""
-    scene = get_scene(scene_key)
-    meta = scene_round_meta(scene["key"], round_key)
-    dims = "、".join(scene_dimensions(scene["key"], round_key))
-    diff_label = {"relaxed": "轻松", "standard": "标准", "intense": "高压"}.get(
-        normalize_difficulty(difficulty), "标准"
-    )
-    extra = ""
-    if meta.get("language") == "English":
-        extra = "\n特别要求：本轮为英语口语测试，主提问一律使用英语。"
-    return (
-        f"你是一位{meta['role_name']}，正在进行「{scene['label']}」的「{meta['label']}」轮次。\n"
-        f"面试难度：{diff_label}；本轮考察维度：{dims}。\n"
-        f"目标单位：{clip(target or topic, 120) or '（未填写）'}；"
-        f"方向/岗位：{clip(position or topic, 120) or '（未填写）'}。\n"
-        "根据对话历史和对方最新回答继续面试：回答含糊或浅显就追问细节，"
-        "回答扎实就换角度深入或提出新问题。"
-        f"{extra}\n"
-        "只输出面试官的下一句话，不要解释，不要复述对方回答。"
+    return InterviewerAgent.build_system_prompt(
+        scene_key=scene_key,
+        round_key=round_key,
+        target=target,
+        position=position,
+        topic=topic,
+        difficulty=difficulty,
     )
 
 
@@ -69,52 +62,204 @@ def _wrap_history(messages: list[dict], candidate_noun: str) -> list:
 
 
 class InterviewTurnState(TypedDict, total=False):
-    history: list[dict]  # LLM 方言的历史（assistant/user 已映射好）
-    answer: str  # 候选人本次回答
+    history: list[dict]  # {"role": "assistant"|"user", "content": str, "round": str, ...}
+    answer: str
     mode: str  # "" 常规流程 | "finish" 手动结束直连收尾评分
     scene: str
     company: str
     position: str
     topic: str
     difficulty: str
+    rounds: list[str]
     current_round: str
-    round_no: int  # 本答是第几轮
+    round_no: int
     max_rounds: int
-    follow_up: str  # 面试官的追问（ask_llm 节点产出）
-    finished: bool  # 是否结束（finish 节点产出）
-    evaluation: str  # 整场结束后的总评
+    asked_in_round: int
+    followup_count: int
+    ask_mode: str  # "new" | "followup" | "next_round"
+    probe: dict | None
+    next_action: str  # "ask_llm" | "finish"
+    scores: list[dict]
+    follow_up: str
+    finished: bool
+    evaluation: str
+
+
+async def evaluate(state: InterviewTurnState) -> dict:
+    """对候选人最新回答做多维即时评分，结果只存进 state.scores，不流式外发。"""
+    scene_key = state.get("scene") or "job"
+    scene = get_scene(scene_key)
+    cur_round = state.get("current_round") or scene["rounds"][0]
+    history = state.get("history") or []
+
+    last_question = next(
+        (m.get("content", "") for m in reversed(history) if m.get("role") == "assistant"),
+        "",
+    )
+    answer = state.get("answer") or ""
+    try:
+        item = await evaluator_agent.evaluate(
+            scene_key=scene_key,
+            round_key=cur_round,
+            question=last_question,
+            answer=answer,
+            topic=state.get("topic") or "",
+        )
+    except Exception as exc:
+        logger.warning("评估官调用失败，已使用兜底评分：%s", exc)
+        dims = scene_dimensions(scene_key, cur_round) or ["综合表现"]
+        item = {
+            "round": cur_round,
+            "question": last_question,
+            "answer": answer,
+            "summary": "评分服务暂时不可用，已记录默认分",
+            "dimensions": [
+                {"dimension": d, "score": 70.0, "comment": "暂未完成评估"} for d in dims
+            ],
+        }
+    return {"scores": [*(state.get("scores") or []), item]}
+
+
+async def route(state: InterviewTurnState) -> dict:
+    """导演质量路由：决定追问、换题、切轮还是收尾，并更新轮次与追问计数。"""
+    scene_key = state.get("scene") or "job"
+    scene = get_scene(scene_key)
+    picked_rounds = state.get("rounds") or session_rounds(scene_key)
+    cur_round = state.get("current_round") or picked_rounds[0]
+    round_no = int(state.get("round_no") or 0)
+    max_rounds = int(state.get("max_rounds") or 0)
+
+    # 全局安全上限：单场总回答次数达到 max_rounds 时直接收尾
+    if max_rounds > 0 and round_no >= max_rounds:
+        return {
+            "next_action": "finish",
+            "ask_mode": "new",
+            "probe": None,
+        }
+
+    history = state.get("history") or []
+    last_question = next(
+        (m.get("content", "") for m in reversed(history) if m.get("role") == "assistant"),
+        "",
+    )
+    scores = state.get("scores") or []
+    latest_score = scores[-1] if scores else None
+    asked_in_round = int(state.get("asked_in_round") or 1)
+    followup_count = int(state.get("followup_count") or 0)
+
+    try:
+        decision = await director_agent.decide(
+            scene_key=scene_key,
+            current_round=cur_round,
+            picked_rounds=picked_rounds,
+            difficulty=state.get("difficulty") or "standard",
+            asked_in_round=asked_in_round,
+            followup_count=followup_count,
+            question=last_question,
+            answer=state.get("answer") or "",
+            latest_score=latest_score,
+        )
+    except Exception as exc:
+        logger.warning("导演路由异常，保守换题：%s", exc)
+        decision = {"action": "next_question", "reason": "导演异常兜底", "focus": "无", "angle": ""}
+
+    action = decision["action"]
+    logger.info(
+        "导演决策 round=%s action=%s focus=%s reason=%s",
+        cur_round,
+        action,
+        decision.get("focus"),
+        decision.get("reason", ""),
+    )
+
+    if action == "finish":
+        return {"next_action": "finish", "ask_mode": "new", "probe": None}
+
+    if action == "next_round":
+        nxt = next_round(scene["key"], cur_round, picked_rounds)
+        if nxt is None:
+            return {"next_action": "finish", "ask_mode": "new", "probe": None}
+        return {
+            "current_round": nxt,
+            "asked_in_round": 0,
+            "followup_count": 0,
+            "ask_mode": "next_round",
+            "probe": None,
+            "next_action": "ask_llm",
+        }
+
+    if action == "followup":
+        return {
+            "followup_count": followup_count + 1,
+            "ask_mode": "followup",
+            "probe": {"focus": decision.get("focus", ""), "angle": decision.get("angle", "")},
+            "next_action": "ask_llm",
+        }
+
+    return {
+        "followup_count": 0,
+        "ask_mode": "new",
+        "probe": None,
+        "next_action": "ask_llm",
+    }
 
 
 async def ask_llm(state: InterviewTurnState) -> dict:
     scene_key = state.get("scene") or "job"
     scene = get_scene(scene_key)
-    sys_prompt = build_interviewer_system_prompt(
-        scene_key=scene_key,
-        round_key=state.get("current_round") or scene["rounds"][0],
-        target=state.get("company") or "",
-        position=state.get("position") or "",
-        topic=state.get("topic") or "",
-        difficulty=state.get("difficulty") or "standard",
+    cur_round = state.get("current_round") or scene["rounds"][0]
+    history = state.get("history") or []
+    ask_mode = state.get("ask_mode") or "new"
+    probe = state.get("probe")
+    last_question = next(
+        (m.get("content", "") for m in reversed(history) if m.get("role") == "assistant"),
+        "",
     )
-    messages = [SystemMessage(content=sys_prompt)]
-    messages.extend(_wrap_history(state["history"], scene["candidate_noun"]))
 
     try:
-        resp = await get_model().ainvoke(messages)
+        follow_up = await interviewer_agent.ask(
+            scene_key=scene_key,
+            round_key=cur_round,
+            target=state.get("company") or "",
+            position=state.get("position") or "",
+            topic=state.get("topic") or "",
+            difficulty=state.get("difficulty") or "standard",
+            history=history,
+            ask_mode=ask_mode,
+            probe=probe,
+            last_question=last_question,
+        )
     except Exception as exc:
         raise llmError() from exc
 
-    follow_up = (resp.content or "").strip()
-    return {"follow_up": follow_up,
-            "history": [*state["history"], {"role": "assistant", "content": follow_up}]}
+    is_followup = ask_mode == "followup"
+    probe_focus = str((probe or {}).get("focus") or "") if is_followup else ""
+    new_asked = int(state.get("asked_in_round") or 0) + (0 if is_followup else 1)
+
+    return {
+        "follow_up": follow_up,
+        "asked_in_round": new_asked,
+        "probe": None,
+        "ask_mode": "new",
+        "history": [
+            *history,
+            {
+                "role": "assistant",
+                "content": follow_up,
+                "round": cur_round,
+                "is_followup": is_followup,
+                "probe_focus": probe_focus,
+            },
+        ],
+    }
 
 
 def finish(state: InterviewTurnState) -> dict:
     return {"finished": True}
 
 
-def route_by_round(state: InterviewTurnState) -> str:
-    return "ask_llm" if state["round_no"] < state["max_rounds"] else "finish"
+def route_after_director(state: InterviewTurnState) -> str:
+    return "finish" if state.get("next_action") == "finish" else "ask_llm"
 
 
 async def generate_evaluation(
@@ -158,9 +303,13 @@ async def score(state: InterviewTurnState) -> dict:
 
 def ingest(state: InterviewTurnState) -> dict:
     """入口节点：把本次回答记入历史，轮数+1"""
+    cur_round = state.get("current_round") or "hr"
     return {
-        "history": [*state["history"], {"role": "user", "content": state["answer"]}],
-        "round_no": state["round_no"] + 1,
+        "history": [
+            *state["history"],
+            {"role": "user", "content": state["answer"], "round": cur_round},
+        ],
+        "round_no": int(state.get("round_no") or 0) + 1,
     }
 
 
@@ -180,6 +329,8 @@ def route_entry(state: InterviewTurnState) -> str:
 def build_turn_graph():
     graph = StateGraph(InterviewTurnState)
     graph.add_node("ask_llm", ask_llm)
+    graph.add_node("evaluate", evaluate)
+    graph.add_node("route", route)
     graph.add_node("finish", finish)
     graph.add_node("score", score)
     graph.add_node("ingest", ingest)
@@ -189,7 +340,9 @@ def build_turn_graph():
         route_entry,
         {"seed": "seed", "ingest": "ingest", "finish": "finish"},
     )
-    graph.add_conditional_edges("ingest", route_by_round, {"ask_llm": "ask_llm", "finish": "finish"})
+    graph.add_edge("ingest", "evaluate")
+    graph.add_edge("evaluate", "route")
+    graph.add_conditional_edges("route", route_after_director, {"ask_llm": "ask_llm", "finish": "finish"})
     graph.add_edge("seed", END)
     graph.add_edge("ask_llm", END)
     graph.add_edge("finish", "score")

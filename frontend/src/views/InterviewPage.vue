@@ -177,7 +177,12 @@ async function onSend() {
   interview.value = {
     ...interview.value,
     messages: [...interview.value.messages, {
-      id: -Date.now(), role: "candidate", content,
+      id: -Date.now(),
+      role: "candidate",
+      content,
+      round: interview.value.current_round,
+      is_followup: false,
+      probe_focus: "",
       created_at: new Date().toISOString(),
     } as MessageOut],
   };
@@ -342,13 +347,33 @@ async function onSend() {
         </button>
       </header>
 
+      <div v-if="interview.rounds.length > 1" class="round-stepper">
+        <div
+          v-for="(r, idx) in interview.rounds"
+          :key="r"
+          class="step-item"
+          :class="{
+            active: interview.status === 'ongoing' && r === interview.current_round,
+            done: interview.status === 'completed' || idx < interview.rounds.indexOf(interview.current_round),
+          }"
+        >
+          <span class="step-dot">
+            {{ interview.status === 'completed' || idx < interview.rounds.indexOf(interview.current_round) ? '✓' : idx + 1 }}
+          </span>
+          <span class="step-name">{{ scenesStore.roundLabel(interview.scene, r) }}</span>
+        </div>
+      </div>
+
       <div ref="msgsEl" class="msgs">
         <div v-for="m in interview.messages" :key="m.id"
              class="row" :class="m.role === 'interviewer' ? 'row-l' : 'row-r'">
           <div class="bubble" :class="m.role">
             <div class="meta">
               <span class="who">
-                {{ m.role === "interviewer" ? scenesStore.roleName(interview.scene, interview.current_round) : "我" }}
+                {{ m.role === "interviewer" ? scenesStore.roleName(interview.scene, m.round || interview.current_round) : "我" }}
+              </span>
+              <span v-if="m.role === 'interviewer' && m.is_followup" class="fu-tag">
+                追问{{ m.probe_focus && m.probe_focus !== '无' ? ` · ${m.probe_focus}` : '' }}
               </span>
               <span class="time">{{ fmtTime(m.created_at) }}</span>
             </div>
@@ -368,6 +393,27 @@ async function onSend() {
         <div v-if="interview.evaluation" class="eval">
           <h4>面试总评</h4>
           <p>{{ interview.evaluation }}</p>
+        </div>
+
+        <div v-if="interview.status === 'completed' && interview.question_scores?.length" class="qscores">
+          <h4>逐题评分明细</h4>
+          <div v-for="qs in interview.question_scores" :key="qs.index" class="qscore-card">
+            <div class="qscore-head">
+              <span class="qscore-idx">第 {{ qs.index }} 题</span>
+              <span class="scene-badge">{{ scenesStore.roundLabel(interview.scene, qs.round) }}</span>
+              <span class="qscore-sum">{{ qs.summary }}</span>
+            </div>
+            <p class="qscore-q">{{ qs.question }}</p>
+            <div class="qscore-dims">
+              <div v-for="d in qs.dimensions" :key="d.dimension" class="dim-row">
+                <span class="dim-name">{{ d.dimension }}</span>
+                <div class="dim-bar">
+                  <div class="dim-fill" :style="{ width: `${Math.min(100, Math.max(0, d.score))}%` }" />
+                </div>
+                <span class="dim-val">{{ Math.round(d.score) }}</span>
+              </div>
+            </div>
+          </div>
         </div>
       </div>
 
@@ -557,6 +603,86 @@ async function onSend() {
 }
 .eval h4 { margin-bottom: 6px; font-size: 14px; color: var(--primary); }
 .eval p { margin: 0; line-height: 1.7; }
+
+.round-stepper {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 10px 4px;
+  border-bottom: 1px solid var(--border);
+  overflow-x: auto;
+}
+.step-item {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 13px;
+  color: var(--text-2);
+  white-space: nowrap;
+}
+.step-dot {
+  width: 20px;
+  height: 20px;
+  border-radius: 50%;
+  border: 1px solid var(--border);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 11px;
+  font-weight: 600;
+}
+.step-item.active { color: var(--primary); font-weight: 600; }
+.step-item.active .step-dot {
+  background: var(--primary);
+  border-color: var(--primary);
+  color: #fff;
+}
+.step-item.done { color: var(--ok); }
+.step-item.done .step-dot {
+  background: var(--ok);
+  border-color: var(--ok);
+  color: #fff;
+}
+.fu-tag {
+  font-size: 11px;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: var(--primary-soft);
+  color: var(--primary);
+  font-weight: 600;
+}
+.qscores {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.qscores h4 {
+  font-size: 14px;
+  color: var(--text);
+  margin: 4px 0 0;
+}
+.qscore-card {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 12px 14px;
+}
+.qscore-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-bottom: 6px;
+}
+.qscore-idx { font-size: 13px; font-weight: 600; }
+.qscore-sum { font-size: 12px; color: var(--text-2); }
+.qscore-q { font-size: 13px; color: var(--text); margin: 0 0 8px; line-height: 1.5; }
+.qscore-dims { display: grid; grid-template-columns: repeat(auto-fit, minmax(160px, 1fr)); gap: 6px 14px; }
+.dim-row { display: flex; align-items: center; gap: 6px; font-size: 12px; }
+.dim-name { min-width: 56px; color: var(--text-2); }
+.dim-bar { flex: 1; height: 6px; border-radius: 999px; background: var(--primary-soft); overflow: hidden; }
+.dim-fill { height: 100%; background: var(--primary); border-radius: 999px; }
+.dim-val { width: 24px; text-align: right; font-weight: 600; }
 
 /* --- 输入区 --- */
 .err { text-align: center; }

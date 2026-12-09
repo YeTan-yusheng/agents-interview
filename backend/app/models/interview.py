@@ -1,5 +1,6 @@
+import json
 from datetime import datetime
-from sqlalchemy import DateTime, ForeignKey, String, Text, func
+from sqlalchemy import Boolean, DateTime, ForeignKey, Integer, String, Text, func
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.core.scenes import session_rounds
@@ -28,6 +29,9 @@ class Interview(Base):
     messages: Mapped[list["Message"]] = relationship(
         back_populates="interview", order_by="Message.id"
     )
+    question_scores: Mapped[list["QuestionScore"]] = relationship(
+        back_populates="interview", order_by="QuestionScore.question_index"
+    )
 
     @property
     def rounds(self) -> list[str]:
@@ -42,6 +46,37 @@ class Message(Base):
     interview_id: Mapped[int] = mapped_column(ForeignKey("interviews.id"), index=True)
     role: Mapped[str] = mapped_column(String(16))
     content: Mapped[str] = mapped_column(Text)
+    round: Mapped[str] = mapped_column(String(32), default="", server_default="")
+    is_followup: Mapped[bool] = mapped_column(Boolean, default=False, server_default="0")
+    probe_focus: Mapped[str] = mapped_column(String(64), default="", server_default="")
     created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
 
     interview: Mapped["Interview"] = relationship(back_populates="messages")
+
+
+class QuestionScore(Base):
+    __tablename__ = "question_scores"
+
+    id: Mapped[int] = mapped_column(primary_key=True, autoincrement=True)
+    interview_id: Mapped[int] = mapped_column(ForeignKey("interviews.id"), index=True)
+    question_index: Mapped[int] = mapped_column(Integer)
+    round: Mapped[str] = mapped_column(String(32), default="", server_default="")
+    question: Mapped[str] = mapped_column(Text)
+    answer: Mapped[str] = mapped_column(Text)
+    summary: Mapped[str] = mapped_column(String(255), default="", server_default="")
+    dimensions_json: Mapped[str] = mapped_column(Text, default="[]")
+    created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
+
+    interview: Mapped["Interview"] = relationship(back_populates="question_scores")
+
+    @property
+    def index(self) -> int:
+        return self.question_index
+
+    @property
+    def dimensions(self) -> list[dict]:
+        try:
+            data = json.loads(self.dimensions_json or "[]")
+            return data if isinstance(data, list) else []
+        except Exception:
+            return []

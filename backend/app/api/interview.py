@@ -20,7 +20,8 @@ async def start(
         db: AsyncSession = Depends(get_db),
 ) -> InterviewOut:
     """开一场新面试：创建会话并生成第一题。"""
-    return await interview_service.start_interview(db, current_user.id, payload)
+    interview = await interview_service.start_interview(db, current_user.id, payload)
+    return interview_service.serialize_interview(interview)
 
 
 @router.get("/{interview_id}", response_model=InterviewOut,
@@ -31,7 +32,8 @@ async def read_interview(
         db: AsyncSession = Depends(get_db)
 ) -> InterviewOut:
     """获取面试详情（需要登录）。"""
-    return await interview_service.get_interview(db, interview_id, current_user.id)
+    interview = await interview_service.get_interview(db, interview_id, current_user.id)
+    return interview_service.serialize_interview(interview)
 
 
 @router.get("", response_model=list[InterviewSummaryOut],
@@ -81,5 +83,6 @@ async def finish_interview(
         db: AsyncSession = Depends(get_db),
 ) -> InterviewOut:
     """结束面试（需要登录）。"""
-    return await interview_service.finish_interview(db, interview_id, current_user.id)
+    interview = await interview_service.finish_interview(db, interview_id, current_user.id)
+    return interview_service.serialize_interview(interview)
 

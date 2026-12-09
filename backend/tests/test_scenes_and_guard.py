@@ -2,7 +2,7 @@ from langchain_core.language_models.fake_chat_models import GenericFakeChatModel
 from langchain_core.messages import AIMessage
 
 from app.agents import interview_graph
-from app.core import prompt_guard, scenes
+from app.core import llm as llm_mod, prompt_guard, scenes
 from app.services import interview_service
 
 
@@ -83,8 +83,20 @@ async def test_scenes_endpoint_and_multiscene_start_and_guard(client, monkeypatc
         ),
         seen_prompts=[],
     )
+    fast_model = GenericFakeChatModel(
+        messages=iter(
+            [
+                AIMessage(content='{"summary": "ok", "dimensions": []}'),
+                AIMessage(
+                    content='{"has_practice": false, "has_data": false, "has_tradeoff": false, "action": "next_question", "reason": "ok", "focus": "无", "angle": ""}'
+                ),
+            ]
+        )
+    )
     monkeypatch.setattr(interview_service, "get_model", lambda: model)
     monkeypatch.setattr(interview_graph, "get_model", lambda: model)
+    monkeypatch.setattr(llm_mod, "get_model", lambda: model)
+    monkeypatch.setattr(llm_mod, "get_fast_model", lambda: fast_model)
 
     headers = await _auth_headers(client, "alice")
 

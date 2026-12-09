@@ -4,14 +4,26 @@ from langchain_core.language_models.fake_chat_models import GenericFakeChatModel
 from langchain_core.messages import AIMessage
 
 from app.agents import interview_graph
+from app.core import llm as llm_mod
 from app.core.config import settings
 from app.services import interview_service
 
 
 def _install_fake_llm(monkeypatch, replies: list[str]) -> None:
     model = GenericFakeChatModel(messages=iter([AIMessage(content=r) for r in replies]))
+    fast_replies = []
+    for _ in range(10):
+        fast_replies.append(AIMessage(content='{"summary": "表现良好", "dimensions": []}'))
+        fast_replies.append(
+            AIMessage(
+                content='{"has_practice": false, "has_data": false, "has_tradeoff": false, "action": "next_question", "reason": "下一题", "focus": "无", "angle": ""}'
+            )
+        )
+    fast_model = GenericFakeChatModel(messages=iter(fast_replies))
     monkeypatch.setattr(interview_service, "get_model", lambda: model)
     monkeypatch.setattr(interview_graph, "get_model", lambda: model)
+    monkeypatch.setattr(llm_mod, "get_model", lambda: model)
+    monkeypatch.setattr(llm_mod, "get_fast_model", lambda: fast_model)
 
 
 async def _auth_headers(client, username: str, password: str = "password123") -> dict[str, str]:

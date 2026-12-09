@@ -4,7 +4,25 @@ export interface MessageOut {
   id: number;
   role: string; // "interviewer" | "candidate"
   content: string;
+  round: string;
+  is_followup: boolean;
+  probe_focus: string;
   created_at: string;
+}
+
+export interface ScoreDimensionOut {
+  dimension: string;
+  score: number;
+  comment: string;
+}
+
+export interface QuestionScoreOut {
+  index: number;
+  round: string;
+  question: string;
+  answer: string;
+  summary: string;
+  dimensions: ScoreDimensionOut[];
 }
 
 export interface InterviewSummaryOut {
@@ -23,6 +41,7 @@ export interface InterviewSummaryOut {
 
 export interface InterviewOut extends InterviewSummaryOut {
   messages: MessageOut[];
+  question_scores: QuestionScoreOut[];
 }
 
 export interface InterviewCreate {

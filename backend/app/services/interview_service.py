@@ -1,3 +1,4 @@
+import json
 import logging
 import time
 from sqlalchemy import select
@@ -10,7 +11,7 @@ from app.agents.interview_graph import build_interviewer_system_prompt, get_turn
 from app.core.prompt_guard import clip
 from app.core.scenes import session_rounds
 from app.exceptions import InterviewNotFoundError, InterviewCloseError, InterviewBusyError
-from app.models.interview import Interview, Message, STATUS_COMPLETED, STATUS_ONGOING
+from app.models.interview import Interview, Message, QuestionScore, STATUS_COMPLETED, STATUS_ONGOING
 from app.core.llm import get_model
 from app.core.config import settings
 from app.exceptions import llmError
@@ -49,11 +50,51 @@ def reset_stream_claims() -> None:
     _claimed_interviews.clear()
 
 
-def sync_projection(db: AsyncSession, interview: Interview, history: list[dict]) -> None:
-    """投影对账：以 checkpoint 的 history 为准，DB 缺几行补几行（幂等）"""
+def serialize_interview(interview: Interview) -> InterviewOut:
+    """序列化面试详情；进行中的会话不泄露逐题评分明细，完赛后统一返回。"""
+    out = InterviewOut.model_validate(interview)
+    if interview.status != STATUS_COMPLETED:
+        out.question_scores = []
+    return out
+
+
+def sync_projection(
+    db: AsyncSession,
+    interview: Interview,
+    history: list[dict],
+    scores: list[dict] | None = None,
+    current_round: str | None = None,
+) -> None:
+    """投影对账：以 checkpoint 为准，DB 缺几行补几行（幂等）"""
     for i in range(len(interview.messages), len(history)):
         m = history[i]
-        db.add(Message(interview_id=interview.id, role=_ROLE_BY_HISTORY[m["role"]], content=m["content"]))
+        db.add(
+            Message(
+                interview_id=interview.id,
+                role=_ROLE_BY_HISTORY[m["role"]],
+                content=m["content"],
+                round=str(m.get("round") or ""),
+                is_followup=bool(m.get("is_followup")),
+                probe_focus=str(m.get("probe_focus") or ""),
+            )
+        )
+    if scores:
+        existing_scores = len(getattr(interview, "question_scores", []) or [])
+        for idx in range(existing_scores, len(scores)):
+            s = scores[idx]
+            db.add(
+                QuestionScore(
+                    interview_id=interview.id,
+                    question_index=idx + 1,
+                    round=str(s.get("round") or ""),
+                    question=str(s.get("question") or ""),
+                    answer=str(s.get("answer") or ""),
+                    summary=str(s.get("summary") or "")[:255],
+                    dimensions_json=json.dumps(s.get("dimensions") or [], ensure_ascii=False),
+                )
+            )
+    if current_round:
+        interview.current_round = current_round
 
 
 async def start_interview(db: AsyncSession, user_id: int, payload: InterviewCreate) -> Interview:
@@ -83,7 +124,7 @@ async def start_interview(db: AsyncSession, user_id: int, payload: InterviewCrea
 
     graph = get_turn_graph()
     await graph.ainvoke({
-        "history": [{"role": "assistant", "content": question}],
+        "history": [{"role": "assistant", "content": question, "round": first_round, "is_followup": False, "probe_focus": ""}],
         "answer": "",
         "mode": "",
         "scene": payload.scene,
@@ -91,19 +132,33 @@ async def start_interview(db: AsyncSession, user_id: int, payload: InterviewCrea
         "position": payload.position,
         "topic": payload.topic,
         "difficulty": payload.difficulty,
+        "rounds": picked_rounds,
         "current_round": first_round,
         "round_no": 0,
         "max_rounds": settings.max_rounds,
+        "asked_in_round": 1,
+        "followup_count": 0,
+        "ask_mode": "new",
+        "probe": None,
+        "next_action": "ask_llm",
+        "scores": [],
         "follow_up": "",
         "finished": False,
         "evaluation": "",
     }, config={"configurable": {"thread_id": str(interview.id)}})
 
-    message = Message(interview_id=interview.id, role=ROLE_INTERVIEWER, content=question)
+    message = Message(
+        interview_id=interview.id,
+        role=ROLE_INTERVIEWER,
+        content=question,
+        round=first_round,
+        is_followup=False,
+        probe_focus="",
+    )
     db.add(message)
 
     await db.commit()
-    await db.refresh(interview, attribute_names=["messages", "created_at"])
+    await db.refresh(interview, attribute_names=["messages", "question_scores", "created_at"])
 
     logger.info(
         "面试开始 id=%s user_id=%s scene=%s round=%s topic=%s",
@@ -115,7 +170,7 @@ async def start_interview(db: AsyncSession, user_id: int, payload: InterviewCrea
 async def get_interview(db: AsyncSession, interview_id: int, user_id: int) -> Interview:
     interview = await db.scalar(
         select(Interview)
-        .options(selectinload(Interview.messages))
+        .options(selectinload(Interview.messages), selectinload(Interview.question_scores))
         .where(
             Interview.id == interview_id,
             Interview.user_id == user_id,
@@ -180,7 +235,13 @@ async def _ensure_seeded(graph, cfg: dict, interview: Interview) -> None:
     if snap.values:
         return
     history = [
-        {"role": "assistant" if m.role == ROLE_INTERVIEWER else "user", "content": m.content}
+        {
+            "role": "assistant" if m.role == ROLE_INTERVIEWER else "user",
+            "content": m.content,
+            "round": m.round or interview.current_round,
+            "is_followup": bool(m.is_followup),
+            "probe_focus": m.probe_focus or "",
+        }
         for m in interview.messages[-MAX_HISTORY:]
     ]
     round_no = sum(1 for m in interview.messages if m.role == ROLE_CANDIDATE)
@@ -193,9 +254,16 @@ async def _ensure_seeded(graph, cfg: dict, interview: Interview) -> None:
         "position": interview.position,
         "topic": interview.topic,
         "difficulty": interview.difficulty,
+        "rounds": interview.rounds,
         "current_round": interview.current_round,
         "round_no": round_no,
         "max_rounds": settings.max_rounds,
+        "asked_in_round": 1,
+        "followup_count": 0,
+        "ask_mode": "new",
+        "probe": None,
+        "next_action": "ask_llm",
+        "scores": [],
         "follow_up": "",
         "finished": False,
         "evaluation": "",
@@ -231,15 +299,21 @@ async def stream_answer(db: AsyncSession, interview: Interview, content: str) ->
     # 终态从事实源读
     state = (await graph.aget_state(cfg)).values
 
-    sync_projection(db, interview, state["history"])
+    sync_projection(
+        db,
+        interview,
+        state["history"],
+        scores=state.get("scores"),
+        current_round=state.get("current_round"),
+    )
 
-    if state["finished"]:
+    if state.get("finished"):
         interview.status = STATUS_COMPLETED
-        interview.evaluation = state["evaluation"]
+        interview.evaluation = state.get("evaluation")
 
     await db.commit()
-    await db.refresh(interview, attribute_names=["messages"])
-    yield {"type": "end", "interview": InterviewOut.model_validate(interview).model_dump(mode="json")}
+    await db.refresh(interview, attribute_names=["messages", "question_scores"])
+    yield {"type": "end", "interview": serialize_interview(interview).model_dump(mode="json")}
 
 
 async def finish_interview(db: AsyncSession, interview_id: int, user_id: int) -> Interview:
@@ -256,12 +330,18 @@ async def finish_interview(db: AsyncSession, interview_id: int, user_id: int) ->
 
         state = await graph.ainvoke({"answer": "", "mode": "finish"}, config=cfg)
 
-        sync_projection(db, interview, state["history"])
+        sync_projection(
+            db,
+            interview,
+            state["history"],
+            scores=state.get("scores"),
+            current_round=state.get("current_round"),
+        )
         interview.status = STATUS_COMPLETED
-        interview.evaluation = state["evaluation"]
+        interview.evaluation = state.get("evaluation")
 
         await db.commit()
-        await db.refresh(interview, attribute_names=["messages"])
+        await db.refresh(interview, attribute_names=["messages", "question_scores"])
         logger.info("面试完成 id=%s user_id=%s", interview_id, user_id)
         return interview
     finally:

@@ -33,7 +33,27 @@ class MessageOut(BaseModel):
     id: int
     role: str
     content: str
+    round: str = ""
+    is_followup: bool = False
+    probe_focus: str = ""
     created_at: datetime
+
+    model_config = {"from_attributes": True}
+
+
+class ScoreDimensionOut(BaseModel):
+    dimension: str
+    score: float
+    comment: str
+
+
+class QuestionScoreOut(BaseModel):
+    index: int
+    round: str
+    question: str
+    answer: str
+    summary: str
+    dimensions: list[ScoreDimensionOut] = []
 
     model_config = {"from_attributes": True}
 
@@ -56,6 +76,7 @@ class InterviewSummaryOut(BaseModel):
 
 class InterviewOut(InterviewSummaryOut):
     messages: list[MessageOut] = []
+    question_scores: list[QuestionScoreOut] = []
 
 
 class AnswerCreate(BaseModel):
