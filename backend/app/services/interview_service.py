@@ -6,13 +6,15 @@ from sqlalchemy.orm import selectinload
 from langchain_core.messages import HumanMessage, SystemMessage
 from collections.abc import AsyncIterator
 
-from app.agents.interview_graph import get_turn_graph, SYSTEM_PROMPT
+from app.agents.interview_graph import build_interviewer_system_prompt, get_turn_graph
+from app.core.prompt_guard import clip
+from app.core.scenes import session_rounds
 from app.exceptions import InterviewNotFoundError, InterviewCloseError, InterviewBusyError
 from app.models.interview import Interview, Message, STATUS_COMPLETED, STATUS_ONGOING
 from app.core.llm import get_model
 from app.core.config import settings
 from app.exceptions import llmError
-from app.schemas.interview import InterviewOut
+from app.schemas.interview import InterviewCreate, InterviewOut
 
 logger = logging.getLogger(__name__)
 
@@ -54,18 +56,42 @@ def sync_projection(db: AsyncSession, interview: Interview, history: list[dict])
         db.add(Message(interview_id=interview.id, role=_ROLE_BY_HISTORY[m["role"]], content=m["content"]))
 
 
-async def start_interview(db: AsyncSession, user_id: int, topic: str) -> Interview:
-    interview = Interview(user_id=user_id, topic=topic)
+async def start_interview(db: AsyncSession, user_id: int, payload: InterviewCreate) -> Interview:
+    picked_rounds = session_rounds(payload.scene, payload.rounds)
+    first_round = picked_rounds[0]
+    interview = Interview(
+        user_id=user_id,
+        topic=payload.topic,
+        scene=payload.scene,
+        company=payload.company,
+        position=payload.position,
+        difficulty=payload.difficulty,
+        selected_rounds=",".join(picked_rounds) if payload.rounds else "",
+        current_round=first_round,
+    )
     db.add(interview)
     await db.flush()
 
-    question = await generate_question(topic)
+    question = await generate_question(
+        topic=payload.topic,
+        scene_key=payload.scene,
+        round_key=first_round,
+        target=payload.company,
+        position=payload.position,
+        difficulty=payload.difficulty,
+    )
 
     graph = get_turn_graph()
     await graph.ainvoke({
         "history": [{"role": "assistant", "content": question}],
         "answer": "",
         "mode": "",
+        "scene": payload.scene,
+        "company": payload.company,
+        "position": payload.position,
+        "topic": payload.topic,
+        "difficulty": payload.difficulty,
+        "current_round": first_round,
         "round_no": 0,
         "max_rounds": settings.max_rounds,
         "follow_up": "",
@@ -79,7 +105,10 @@ async def start_interview(db: AsyncSession, user_id: int, topic: str) -> Intervi
     await db.commit()
     await db.refresh(interview, attribute_names=["messages", "created_at"])
 
-    logger.info("面试开始 id=%s user_id=%s topic=%s", interview.id, user_id, topic)
+    logger.info(
+        "面试开始 id=%s user_id=%s scene=%s round=%s topic=%s",
+        interview.id, user_id, payload.scene, first_round, payload.topic,
+    )
     return interview
 
 
@@ -111,13 +140,28 @@ async def list_interviews(
     return list(interviews.scalars().all())
 
 
-async def generate_question(topic: str) -> str:
+async def generate_question(
+    topic: str,
+    scene_key: str = "job",
+    round_key: str = "hr",
+    target: str = "",
+    position: str = "",
+    difficulty: str = "standard",
+) -> str:
     start = time.perf_counter()
+    sys_prompt = build_interviewer_system_prompt(
+        scene_key=scene_key,
+        round_key=round_key,
+        target=target,
+        position=position,
+        topic=topic,
+        difficulty=difficulty,
+    )
 
     try:
         resp = await get_model().ainvoke([
-            SystemMessage(content=SYSTEM_PROMPT),
-            HumanMessage(content=f"应聘方向：{topic}"),
+            SystemMessage(content=sys_prompt),
+            HumanMessage(content=f"请提出开场第一个问题。目标与方向：{clip(topic, 200)}"),
         ])
     except Exception as exc:
         logger.error("LLM 调用失败 topic=%s error=%s", topic, exc)
@@ -144,6 +188,12 @@ async def _ensure_seeded(graph, cfg: dict, interview: Interview) -> None:
         "history": history,
         "answer": "",
         "mode": "",
+        "scene": interview.scene,
+        "company": interview.company,
+        "position": interview.position,
+        "topic": interview.topic,
+        "difficulty": interview.difficulty,
+        "current_round": interview.current_round,
         "round_no": round_no,
         "max_rounds": settings.max_rounds,
         "follow_up": "",

@@ -20,7 +20,7 @@ async def start(
         db: AsyncSession = Depends(get_db),
 ) -> InterviewOut:
     """开一场新面试：创建会话并生成第一题。"""
-    return await interview_service.start_interview(db, current_user.id, payload.topic)
+    return await interview_service.start_interview(db, current_user.id, payload)
 
 
 @router.get("/{interview_id}", response_model=InterviewOut,

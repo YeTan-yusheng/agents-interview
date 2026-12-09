@@ -1,6 +1,8 @@
+import type { Difficulty } from "./scene";
+
 export interface MessageOut {
   id: number;
-  role: string;        // "interviewer" | "candidate"
+  role: string; // "interviewer" | "candidate"
   content: string;
   created_at: string;
 }
@@ -8,6 +10,12 @@ export interface MessageOut {
 export interface InterviewSummaryOut {
   id: number;
   topic: string;
+  scene: string;
+  company: string;
+  position: string;
+  difficulty: Difficulty;
+  rounds: string[];
+  current_round: string;
   status: string;
   created_at: string;
   evaluation: string | null;
@@ -18,7 +26,12 @@ export interface InterviewOut extends InterviewSummaryOut {
 }
 
 export interface InterviewCreate {
-  topic: string;
+  topic?: string;
+  scene: string;
+  company: string;
+  position?: string;
+  difficulty: Difficulty;
+  rounds: string[];
 }
 
 export interface AnswerCreate {

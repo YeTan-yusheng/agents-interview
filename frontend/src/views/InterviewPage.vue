@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { nextTick, onBeforeUnmount, onMounted, ref, watch } from "vue";
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import { ApiError } from "../api/client";
 import {
   fetchInterview,
@@ -8,9 +8,20 @@ import {
   startInterview,
   streamAnswer,
 } from "../api/interview";
+import { DIFFICULTY_OPTIONS, useScenesStore } from "../stores/scenes";
 import type { InterviewOut, InterviewSummaryOut, MessageOut } from "../types/interview";
+import type { Difficulty } from "../types/scene";
 
-const topic = ref("");
+const scenesStore = useScenesStore();
+
+const selectedScene = ref("job");
+const company = ref("");
+const position = ref("");
+const difficulty = ref<Difficulty>("standard");
+const pickedRounds = ref<string[]>(["hr"]);
+
+const currentScene = computed(() => scenesStore.sceneOf(selectedScene.value));
+
 const interview = ref<InterviewOut | null>(null);
 const streamingText = ref(""); // 流式气泡：面试官正在说的话
 const draft = ref("");
@@ -21,6 +32,23 @@ const errorText = ref("");
 const history = ref<InterviewSummaryOut[]>([]); // 历史面试摘要列表
 const msgsEl = ref<HTMLElement | null>(null);
 let streamController: AbortController | null = null;
+
+function selectScene(key: string) {
+  selectedScene.value = key;
+  const sc = scenesStore.sceneOf(key);
+  pickedRounds.value = sc.rounds.length ? [sc.rounds[0]] : [];
+}
+
+function toggleRound(rnd: string) {
+  const list = pickedRounds.value;
+  if (list.includes(rnd)) {
+    if (list.length <= 1) return; // 至少保留一轮
+    pickedRounds.value = list.filter((r) => r !== rnd);
+  } else {
+    const order = currentScene.value.rounds;
+    pickedRounds.value = order.filter((r) => r === rnd || list.includes(r));
+  }
+}
 
 function abortActiveStream() {
   if (streamController) {
@@ -33,6 +61,12 @@ function updateHistoryItem(updated: InterviewOut) {
   const summary: InterviewSummaryOut = {
     id: updated.id,
     topic: updated.topic,
+    scene: updated.scene,
+    company: updated.company,
+    position: updated.position,
+    difficulty: updated.difficulty,
+    rounds: updated.rounds,
+    current_round: updated.current_round,
     status: updated.status,
     created_at: updated.created_at,
     evaluation: updated.evaluation,
@@ -46,6 +80,8 @@ function updateHistoryItem(updated: InterviewOut) {
 }
 
 onMounted(async () => {
+  await scenesStore.ensureLoaded();
+  selectScene(selectedScene.value);
   try {
     history.value = await listInterviews();
   } catch {
@@ -80,15 +116,22 @@ function backToStart() {
 }
 
 async function onNewInterview() {
-  const cleanTopic = topic.value.trim();
-  if (cleanTopic.length < 2 || creating.value) return;
+  const cleanCompany = company.value.trim();
+  if (cleanCompany.length < 2 || creating.value) return;
   errorText.value = "";
   creating.value = true;
   try {
-    const created = await startInterview({ topic: cleanTopic });
+    const created = await startInterview({
+      scene: selectedScene.value,
+      company: cleanCompany,
+      position: position.value.trim(),
+      difficulty: difficulty.value,
+      rounds: pickedRounds.value,
+    });
     interview.value = created;
     updateHistoryItem(created);
-    topic.value = "";
+    company.value = "";
+    position.value = "";
   } catch (e) {
     errorText.value = e instanceof ApiError ? e.message : "开场失败，请稍后重试";
   } finally {
@@ -180,15 +223,83 @@ async function onSend() {
     <!-- ===== 开场面板 ===== -->
     <div v-if="!interview" class="card start-card">
       <h1>AI 模拟面试</h1>
-      <p class="sub">输入应聘方向，面试官将结合你的回答持续追问</p>
+      <p class="sub">{{ currentScene.tagline }}</p>
 
-      <div class="field new-row">
-        <input v-model="topic" class="input" :disabled="creating" placeholder="应聘方向，如：Python 后端开发"
-               @keyup.enter="onNewInterview" />
-        <button class="btn btn-primary" :disabled="creating || topic.trim().length < 2" @click="onNewInterview">
-          {{ creating ? "准备中…" : "开新面试" }}
+      <div class="scene-tabs">
+        <button
+          v-for="sc in scenesStore.scenes"
+          :key="sc.key"
+          type="button"
+          class="scene-tab"
+          :class="{ active: selectedScene === sc.key }"
+          @click="selectScene(sc.key)"
+        >
+          {{ sc.label }}
         </button>
       </div>
+
+      <div class="field">
+        <label>{{ currentScene.materials.target.label }}</label>
+        <input
+          v-model="company"
+          class="input"
+          :disabled="creating"
+          :placeholder="currentScene.materials.target.placeholder"
+          @keyup.enter="onNewInterview"
+        />
+      </div>
+
+      <div class="field">
+        <label>{{ currentScene.materials.position.label }}（选填）</label>
+        <input
+          v-model="position"
+          class="input"
+          :disabled="creating"
+          :placeholder="currentScene.materials.position.placeholder"
+          @keyup.enter="onNewInterview"
+        />
+      </div>
+
+      <div class="field">
+        <label>面试轮次（可多选）</label>
+        <div class="chips">
+          <button
+            v-for="r in currentScene.rounds"
+            :key="r"
+            type="button"
+            class="chip"
+            :class="{ active: pickedRounds.includes(r) }"
+            @click="toggleRound(r)"
+          >
+            {{ currentScene.round_labels[r] || r }}
+          </button>
+        </div>
+      </div>
+
+      <div class="field">
+        <label>面试强度</label>
+        <div class="chips">
+          <button
+            v-for="d in DIFFICULTY_OPTIONS"
+            :key="d.value"
+            type="button"
+            class="chip"
+            :class="{ active: difficulty === d.value }"
+            :title="d.desc"
+            @click="difficulty = d.value"
+          >
+            {{ d.label }}
+          </button>
+        </div>
+      </div>
+
+      <button
+        class="btn btn-primary btn-block"
+        :disabled="creating || company.trim().length < 2"
+        @click="onNewInterview"
+      >
+        {{ creating ? "准备中…" : "开新面试" }}
+      </button>
 
       <p v-if="errorText" class="err">{{ errorText }}</p>
 
@@ -196,8 +307,12 @@ async function onSend() {
         <h4 class="hist-title">或继续历史面试</h4>
         <ul class="hist">
           <li v-for="it in history" :key="it.id" @click="selectInterview(it.id)">
-            <span class="hist-topic">{{ it.topic }}</span>
+            <span class="hist-left">
+              <span class="scene-badge">{{ scenesStore.sceneOf(it.scene).short }}</span>
+              <span class="hist-topic">{{ it.topic }}</span>
+            </span>
             <span class="hist-status" :class="it.status">
+              {{ scenesStore.roundLabel(it.scene, it.current_round) }} ·
               {{ it.status === "ongoing" ? "进行中" : "已结束" }}
             </span>
           </li>
@@ -210,7 +325,9 @@ async function onSend() {
       <header class="iv-head">
         <button class="btn btn-ghost back" @click="backToStart">←</button>
         <div class="iv-title">
+          <span class="scene-badge">{{ scenesStore.sceneOf(interview.scene).short }}</span>
           <span class="iv-topic">{{ interview.topic }}</span>
+          <span class="pill">{{ scenesStore.roundLabel(interview.scene, interview.current_round) }}</span>
           <span class="pill" :class="interview.status">
             {{ interview.status === "ongoing" ? "进行中" : "已结束" }}
           </span>
@@ -230,7 +347,9 @@ async function onSend() {
              class="row" :class="m.role === 'interviewer' ? 'row-l' : 'row-r'">
           <div class="bubble" :class="m.role">
             <div class="meta">
-              <span class="who">{{ m.role === "interviewer" ? "面试官" : "我" }}</span>
+              <span class="who">
+                {{ m.role === "interviewer" ? scenesStore.roleName(interview.scene, interview.current_round) : "我" }}
+              </span>
               <span class="time">{{ fmtTime(m.created_at) }}</span>
             </div>
             {{ m.content }}
@@ -239,7 +358,9 @@ async function onSend() {
 
         <div v-if="streamingText" class="row row-l">
           <div class="bubble interviewer">
-            <div class="meta"><span class="who">面试官</span></div>
+            <div class="meta">
+              <span class="who">{{ scenesStore.roleName(interview.scene, interview.current_round) }}</span>
+            </div>
             {{ streamingText }}<span class="caret">▍</span>
           </div>
         </div>
@@ -280,13 +401,66 @@ async function onSend() {
 
 /* --- 开场面板 --- */
 .start-card {
-  margin-top: 10vh;
+  margin-top: 5vh;
   text-align: center;
 }
 .start-card h1 { font-size: 24px; margin-bottom: 6px; }
-.start-card .sub { color: var(--text-2); font-size: 14px; margin-bottom: 22px; }
-.new-row { display: flex; gap: 10px; }
-.new-row .input { flex: 1; }
+.start-card .sub { color: var(--text-2); font-size: 14px; margin-bottom: 18px; }
+.scene-tabs {
+  display: flex;
+  gap: 8px;
+  justify-content: center;
+  margin-bottom: 18px;
+}
+.scene-tab {
+  font: inherit;
+  font-size: 14px;
+  font-weight: 500;
+  padding: 7px 18px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--text-2);
+  cursor: pointer;
+  transition: all 0.15s;
+}
+.scene-tab.active {
+  background: var(--primary);
+  border-color: var(--primary);
+  color: #fff;
+}
+.chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.chip {
+  font: inherit;
+  font-size: 13px;
+  padding: 6px 14px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--text-2);
+  cursor: pointer;
+  transition: all 0.15s;
+}
+.chip.active {
+  border-color: var(--primary);
+  background: var(--primary-soft);
+  color: var(--primary);
+  font-weight: 500;
+}
+.scene-badge {
+  font-size: 11px;
+  font-weight: 600;
+  padding: 2px 7px;
+  border-radius: 6px;
+  background: var(--primary-soft);
+  color: var(--primary);
+  white-space: nowrap;
+}
+.hist-left { display: flex; align-items: center; gap: 8px; min-width: 0; }
 .hist-title {
   margin: 26px 0 8px;
   font-size: 14px;

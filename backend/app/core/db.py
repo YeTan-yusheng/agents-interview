@@ -1,5 +1,6 @@
 from collections.abc import AsyncGenerator
-from sqlalchemy.ext.asyncio import AsyncSession,async_sessionmaker,create_async_engine
+from sqlalchemy import text
+from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker, create_async_engine
 from app.core.config import settings
 
 engine = create_async_engine(
@@ -9,8 +10,40 @@ engine = create_async_engine(
     max_overflow=5,
 )
 
-AsyncSessionLocal = async_sessionmaker(bind=engine,autoflush=False,expire_on_commit=False)
+AsyncSessionLocal = async_sessionmaker(bind=engine, autoflush=False, expire_on_commit=False)
 
-async def get_db() -> AsyncGenerator[AsyncSession,None]:
+
+async def get_db() -> AsyncGenerator[AsyncSession, None]:
     async with AsyncSessionLocal() as db:
         yield db
+
+
+async def ensure_interview_schema(db_engine: AsyncEngine) -> None:
+    """增量补列：create_all 不会给已有 interviews 表补新列，启动时按需安全补齐。"""
+    async with db_engine.begin() as conn:
+        rows = (
+            await conn.execute(
+                text(
+                    "SELECT COLUMN_NAME, CHARACTER_MAXIMUM_LENGTH "
+                    "FROM information_schema.COLUMNS "
+                    "WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'interviews'"
+                )
+            )
+        ).all()
+        if not rows:
+            return
+        cols = {str(name).lower(): length for name, length in rows}
+        topic_len = cols.get("topic")
+        if topic_len is not None and int(topic_len) < 200:
+            await conn.execute(text("ALTER TABLE interviews MODIFY COLUMN topic VARCHAR(200) NOT NULL"))
+        additions = [
+            ("scene", "VARCHAR(32) NOT NULL DEFAULT 'job'"),
+            ("company", "VARCHAR(120) NOT NULL DEFAULT ''"),
+            ("position", "VARCHAR(120) NOT NULL DEFAULT ''"),
+            ("difficulty", "VARCHAR(16) NOT NULL DEFAULT 'standard'"),
+            ("selected_rounds", "VARCHAR(200) NOT NULL DEFAULT ''"),
+            ("current_round", "VARCHAR(32) NOT NULL DEFAULT 'hr'"),
+        ]
+        for col, ddl in additions:
+            if col not in cols:
+                await conn.execute(text(f"ALTER TABLE interviews ADD COLUMN {col} {ddl}"))

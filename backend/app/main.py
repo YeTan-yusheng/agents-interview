@@ -11,9 +11,9 @@ from langgraph.checkpoint.sqlite.aio import AsyncSqliteSaver
 
 from app.agents.interview_graph import init_turn_graph
 from app.core.config import settings
-from app.core.db import get_db, engine
+from app.core.db import get_db, engine, ensure_interview_schema
 from app.core.log import setup_logging
-from app.api import users, interview
+from app.api import users, interview, scenes
 from app.exceptions import (
     DuplicateUsernameError,
     InvalidCredentialsError,
@@ -33,6 +33,7 @@ async def lifespan(app: FastAPI):
     import app.models
     async with engine.begin() as conn:
         await conn.run_sync(Base.metadata.create_all)
+    await ensure_interview_schema(engine)
 
     os.makedirs("data",exist_ok=True)
     async with AsyncSqliteSaver.from_conn_string("data/checkpoints.db") as saver:
@@ -51,6 +52,7 @@ app = FastAPI(
 
 app.include_router(users.router, prefix="/api")
 app.include_router(interview.router, prefix="/api")
+app.include_router(scenes.router, prefix="/api")
 
 
 @app.middleware("http")
