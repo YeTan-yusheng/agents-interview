@@ -2,11 +2,12 @@
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import { ApiError } from "../api/client";
 import {
+  extractMaterial,
   fetchInterview,
   finishInterview,
   listInterviews,
-  startInterview,
   streamAnswer,
+  streamStartInterview,
 } from "../api/interview";
 import { DIFFICULTY_OPTIONS, useScenesStore } from "../stores/scenes";
 import type { InterviewOut, InterviewSummaryOut, MessageOut } from "../types/interview";
@@ -17,8 +18,15 @@ const scenesStore = useScenesStore();
 const selectedScene = ref("job");
 const company = ref("");
 const position = ref("");
+const jdText = ref("");
+const resumeText = ref("");
 const difficulty = ref<Difficulty>("standard");
 const pickedRounds = ref<string[]>(["hr"]);
+const uploadingTarget = ref<"" | "spec" | "profile">("");
+const uploadHint = ref("");
+const specFileEl = ref<HTMLInputElement | null>(null);
+const profileFileEl = ref<HTMLInputElement | null>(null);
+const prepSteps = ref<{ stage: string; label: string; state: "start" | "done" }[]>([]);
 
 const currentScene = computed(() => scenesStore.sceneOf(selectedScene.value));
 
@@ -109,33 +117,129 @@ watch(
 
 function backToStart() {
   abortActiveStream();
+  creating.value = false;
   streaming.value = false;
   streamingText.value = "";
+  prepSteps.value = [];
   interview.value = null;
   errorText.value = "";
+}
+
+function trackPrepStep(stage: string, label: string, state: "start" | "done") {
+  const idx = prepSteps.value.findIndex((s) => s.stage === stage);
+  if (idx >= 0) {
+    prepSteps.value[idx] = { stage, label, state };
+  } else {
+    prepSteps.value.push({ stage, label, state });
+  }
+}
+
+async function onMaterialFileChange(kind: "spec" | "profile", ev: Event) {
+  const input = ev.target as HTMLInputElement;
+  const file = input.files?.[0];
+  input.value = "";
+  if (!file) return;
+  errorText.value = "";
+  uploadHint.value = "";
+  uploadingTarget.value = kind;
+  try {
+    const res = await extractMaterial(file);
+    if (kind === "spec") {
+      jdText.value = res.text;
+    } else {
+      resumeText.value = res.text;
+    }
+    uploadHint.value = `已提取 ${file.name}（${res.chars} 字）`;
+  } catch (e) {
+    errorText.value = e instanceof ApiError ? e.message : "文件解析失败";
+  } finally {
+    uploadingTarget.value = "";
+  }
 }
 
 async function onNewInterview() {
   const cleanCompany = company.value.trim();
   if (cleanCompany.length < 2 || creating.value) return;
   errorText.value = "";
+  uploadHint.value = "";
   creating.value = true;
+  streaming.value = true;
+  streamingText.value = "";
+  prepSteps.value = [];
+
+  const sc = currentScene.value;
+  const firstRound = pickedRounds.value[0] || sc.rounds[0];
+  const shellTopic = position.value.trim() ? `${cleanCompany} · ${position.value.trim()}` : cleanCompany;
+
+  // 先切入房间展示会前准备实时进度清单
+  interview.value = {
+    id: 0,
+    topic: shellTopic,
+    scene: selectedScene.value,
+    company: cleanCompany,
+    position: position.value.trim(),
+    difficulty: difficulty.value,
+    rounds: [...pickedRounds.value],
+    current_round: firstRound,
+    status: "ongoing",
+    created_at: new Date().toISOString(),
+    evaluation: null,
+    messages: [],
+    question_scores: [],
+  };
+
+  abortActiveStream();
+  const controller = new AbortController();
+  streamController = controller;
+
   try {
-    const created = await startInterview({
-      scene: selectedScene.value,
-      company: cleanCompany,
-      position: position.value.trim(),
-      difficulty: difficulty.value,
-      rounds: pickedRounds.value,
-    });
-    interview.value = created;
-    updateHistoryItem(created);
-    company.value = "";
-    position.value = "";
+    await streamStartInterview(
+      {
+        scene: selectedScene.value,
+        company: cleanCompany,
+        position: position.value.trim(),
+        jd_text: jdText.value.trim(),
+        resume_text: resumeText.value.trim(),
+        difficulty: difficulty.value,
+        rounds: pickedRounds.value,
+      },
+      (ev) => {
+        if (ev.type === "session" && interview.value) {
+          interview.value.id = ev.interview_id;
+        } else if (ev.type === "progress") {
+          trackPrepStep(ev.stage, ev.label, ev.state);
+        } else if (ev.type === "token") {
+          streamingText.value += ev.content;
+        } else if (ev.type === "end") {
+          interview.value = ev.interview;
+          updateHistoryItem(ev.interview);
+          streamingText.value = "";
+          prepSteps.value = [];
+          company.value = "";
+          position.value = "";
+          jdText.value = "";
+          resumeText.value = "";
+        } else if (ev.type === "error") {
+          errorText.value = ev.message;
+          streamingText.value = "";
+        }
+      },
+      controller.signal,
+    );
   } catch (e) {
+    if (e instanceof DOMException && e.name === "AbortError") {
+      return;
+    }
     errorText.value = e instanceof ApiError ? e.message : "开场失败，请稍后重试";
+    if (!interview.value?.id) {
+      interview.value = null;
+    }
   } finally {
+    if (streamController === controller) {
+      streamController = null;
+    }
     creating.value = false;
+    streaming.value = false;
   }
 }
 
@@ -202,7 +306,7 @@ async function onSend() {
           interview.value = ev.interview; // 全量覆盖 = 唯一事实
           updateHistoryItem(ev.interview);
           streamingText.value = "";
-        } else {
+        } else if (ev.type === "error") {
           errorText.value = ev.message;
           streamingText.value = "";
         }
@@ -264,6 +368,64 @@ async function onSend() {
           @keyup.enter="onNewInterview"
         />
       </div>
+
+      <div class="field">
+        <div class="label-row">
+          <label>{{ currentScene.materials.spec.label }}（选填）</label>
+          <button
+            type="button"
+            class="upload-link"
+            :disabled="creating || uploadingTarget !== ''"
+            @click="specFileEl?.click()"
+          >
+            {{ uploadingTarget === "spec" ? "提取中…" : "上传文件提取" }}
+          </button>
+          <input
+            ref="specFileEl"
+            type="file"
+            class="hidden-file"
+            accept=".txt,.md,.pdf,.png,.jpg,.jpeg,.webp"
+            @change="onMaterialFileChange('spec', $event)"
+          />
+        </div>
+        <textarea
+          v-model="jdText"
+          class="input textarea"
+          rows="3"
+          :disabled="creating"
+          :placeholder="currentScene.materials.spec.placeholder"
+        />
+      </div>
+
+      <div class="field">
+        <div class="label-row">
+          <label>{{ currentScene.materials.profile.label }}（选填）</label>
+          <button
+            type="button"
+            class="upload-link"
+            :disabled="creating || uploadingTarget !== ''"
+            @click="profileFileEl?.click()"
+          >
+            {{ uploadingTarget === "profile" ? "提取中…" : "上传文件提取" }}
+          </button>
+          <input
+            ref="profileFileEl"
+            type="file"
+            class="hidden-file"
+            accept=".txt,.md,.pdf,.png,.jpg,.jpeg,.webp"
+            @change="onMaterialFileChange('profile', $event)"
+          />
+        </div>
+        <textarea
+          v-model="resumeText"
+          class="input textarea"
+          rows="3"
+          :disabled="creating"
+          :placeholder="currentScene.materials.profile.placeholder"
+        />
+      </div>
+
+      <p v-if="uploadHint" class="hint upload-ok">{{ uploadHint }}</p>
 
       <div class="field">
         <label>面试轮次（可多选）</label>
@@ -365,6 +527,14 @@ async function onSend() {
       </div>
 
       <div ref="msgsEl" class="msgs">
+        <div v-if="prepSteps.length" class="prep-box">
+          <div class="prep-title">正在进行会前准备</div>
+          <div v-for="st in prepSteps" :key="st.stage" class="prep-item" :class="st.state">
+            <span class="prep-dot">{{ st.state === 'done' ? '✓' : '…' }}</span>
+            <span>{{ st.label }}</span>
+          </div>
+        </div>
+
         <div v-for="m in interview.messages" :key="m.id"
              class="row" :class="m.role === 'interviewer' ? 'row-l' : 'row-r'">
           <div class="bubble" :class="m.role">
@@ -683,6 +853,51 @@ async function onSend() {
 .dim-bar { flex: 1; height: 6px; border-radius: 999px; background: var(--primary-soft); overflow: hidden; }
 .dim-fill { height: 100%; background: var(--primary); border-radius: 999px; }
 .dim-val { width: 24px; text-align: right; font-weight: 600; }
+
+.label-row {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  margin-bottom: 6px;
+}
+.label-row label { margin-bottom: 0; }
+.upload-link {
+  border: none;
+  background: none;
+  color: var(--primary);
+  font-size: 12px;
+  cursor: pointer;
+  padding: 0;
+}
+.upload-link:disabled { opacity: 0.5; cursor: not-allowed; }
+.hidden-file { display: none; }
+.textarea { resize: vertical; min-height: 68px; }
+.upload-ok { color: var(--ok); margin: -4px 0 12px; text-align: left; }
+.prep-box {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 12px 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.prep-title { font-size: 13px; font-weight: 600; color: var(--primary); }
+.prep-item { display: flex; align-items: center; gap: 8px; font-size: 13px; color: var(--text-2); }
+.prep-item.done { color: var(--ok); }
+.prep-dot {
+  width: 18px;
+  height: 18px;
+  border-radius: 50%;
+  background: var(--primary-soft);
+  color: var(--primary);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 11px;
+  font-weight: 700;
+}
+.prep-item.done .prep-dot { background: var(--ok); color: #fff; }
 
 /* --- 输入区 --- */
 .err { text-align: center; }

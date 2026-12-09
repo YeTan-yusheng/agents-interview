@@ -24,6 +24,26 @@ async def start(
     return interview_service.serialize_interview(interview)
 
 
+@router.post("/start", summary="流式开场：会前并发准备链 + 实时进度 + 首题流式输出（需要登录）")
+async def stream_start(
+        payload: InterviewCreate,
+        current_user: User = Depends(get_current_user),
+        db: AsyncSession = Depends(get_db),
+):
+    interview = await interview_service.create_interview_shell(db, current_user.id, payload)
+    if not interview_service.claim_interview_stream(interview.id):
+        raise InterviewBusyError()
+
+    async def sse():
+        try:
+            async for chunk in interview_service.stream_start_interview(db, interview, payload):
+                yield f"data: {json.dumps(chunk, ensure_ascii=False)}\n\n"
+        finally:
+            interview_service.release_interview_stream(interview.id)
+
+    return StreamingResponse(sse(), media_type="text/event-stream")
+
+
 @router.get("/{interview_id}", response_model=InterviewOut,
             summary="根据面试ID获取面试详情（需要登录）。")
 async def read_interview(

@@ -1,3 +1,4 @@
+import asyncio
 import logging
 from typing import TypedDict
 from langgraph.graph import END, START, StateGraph
@@ -5,8 +6,13 @@ from langchain_core.messages import AIMessage, HumanMessage, SystemMessage
 
 from app.agents.director import DirectorAgent
 from app.agents.evaluator import EvaluatorAgent
+from app.agents.intel_researcher import IntelResearcherAgent
 from app.agents.interviewer import InterviewerAgent
+from app.agents.jd_profiler import JDProfilerAgent
+from app.agents.question_bank_generator import QuestionBankGeneratorAgent
+from app.agents.resume_digger import ResumeDiggerAgent
 from app.core.llm import get_model
+from app.core.progress import named_run
 from app.core.prompt_guard import wrap
 from app.core.scenes import get_scene, next_round, scene_dimensions, session_rounds
 from app.exceptions import llmError
@@ -16,6 +22,10 @@ logger = logging.getLogger(__name__)
 interviewer_agent = InterviewerAgent()
 evaluator_agent = EvaluatorAgent()
 director_agent = DirectorAgent()
+resume_digger = ResumeDiggerAgent()
+jd_profiler = JDProfilerAgent()
+intel_researcher = IntelResearcherAgent()
+qbank_generator = QuestionBankGeneratorAgent()
 
 # 保留供外部引用兼容
 SYSTEM_PROMPT = (
@@ -64,14 +74,18 @@ def _wrap_history(messages: list[dict], candidate_noun: str) -> list:
 class InterviewTurnState(TypedDict, total=False):
     history: list[dict]  # {"role": "assistant"|"user", "content": str, "round": str, ...}
     answer: str
-    mode: str  # "" 常规流程 | "finish" 手动结束直连收尾评分
+    mode: str  # "" 常规流程 | "start" 会前准备流 | "finish" 手动结束直连收尾评分
     scene: str
     company: str
     position: str
     topic: str
+    jd_text: str
+    resume_text: str
     difficulty: str
     rounds: list[str]
     current_round: str
+    current_question_id: str
+    prep: dict
     round_no: int
     max_rounds: int
     asked_in_round: int
@@ -83,6 +97,65 @@ class InterviewTurnState(TypedDict, total=False):
     follow_up: str
     finished: bool
     evaluation: str
+
+
+async def run_prep(state: InterviewTurnState) -> dict:
+    """会前准备链：3 个调研/分析 Agent 并发，再并发生成各选中轮次的题库。"""
+    scene_key = state.get("scene") or "job"
+    picked_rounds = state.get("rounds") or session_rounds(scene_key)
+    target = state.get("company") or state.get("topic") or ""
+    position = state.get("position") or ""
+
+    candidate_profile, jd_analysis, company_intel = await asyncio.gather(
+        named_run(
+            "prep:resume_digger",
+            lambda: resume_digger.run(
+                scene_key=scene_key,
+                resume_text=state.get("resume_text") or "",
+            ),
+        ),
+        named_run(
+            "prep:jd_profiler",
+            lambda: jd_profiler.run(
+                scene_key=scene_key,
+                jd_text=state.get("jd_text") or "",
+                position=position,
+            ),
+        ),
+        named_run(
+            "prep:intel_researcher",
+            lambda: intel_researcher.run(
+                scene_key=scene_key,
+                target=target,
+                position=position,
+            ),
+        ),
+    )
+
+    resume_summary = "\n".join(candidate_profile.get("highlights") or [])
+    question_bank = await qbank_generator.generate(
+        scene_key=scene_key,
+        picked_rounds=picked_rounds,
+        resume_summary=resume_summary,
+        jd_profile=jd_analysis,
+        company_intel=company_intel,
+    )
+
+    return {
+        "prep": {
+            "resume_summary": resume_summary,
+            "candidate_profile": candidate_profile,
+            "jd_analysis": jd_analysis,
+            "company_intel": company_intel,
+            "question_bank": question_bank,
+        },
+        "current_round": picked_rounds[0],
+        "asked_in_round": 0,
+        "followup_count": 0,
+        "ask_mode": "new",
+        "probe": None,
+        "history": state.get("history") or [],
+    }
 
 
 async def evaluate(state: InterviewTurnState) -> dict:
@@ -216,6 +289,19 @@ async def ask_llm(state: InterviewTurnState) -> dict:
         "",
     )
 
+    prep = state.get("prep") or None
+    bank = list((prep or {}).get("question_bank") or [])
+    current_question_id = state.get("current_question_id") or ""
+    picked_q_text = ""
+
+    if ask_mode != "followup" and bank:
+        next_q = next((q for q in bank if q.get("round") == cur_round and not q.get("asked")), None)
+        if next_q is not None:
+            next_q["asked"] = True
+            current_question_id = str(next_q.get("id") or "")
+            picked_q_text = str(next_q.get("question") or "")
+            prep = {**prep, "question_bank": bank}
+
     try:
         follow_up = await interviewer_agent.ask(
             scene_key=scene_key,
@@ -228,6 +314,8 @@ async def ask_llm(state: InterviewTurnState) -> dict:
             ask_mode=ask_mode,
             probe=probe,
             last_question=last_question,
+            prep=prep,
+            current_question=picked_q_text,
         )
     except Exception as exc:
         raise llmError() from exc
@@ -236,9 +324,10 @@ async def ask_llm(state: InterviewTurnState) -> dict:
     probe_focus = str((probe or {}).get("focus") or "") if is_followup else ""
     new_asked = int(state.get("asked_in_round") or 0) + (0 if is_followup else 1)
 
-    return {
+    out: dict = {
         "follow_up": follow_up,
         "asked_in_round": new_asked,
+        "current_question_id": current_question_id,
         "probe": None,
         "ask_mode": "new",
         "history": [
@@ -252,6 +341,9 @@ async def ask_llm(state: InterviewTurnState) -> dict:
             },
         ],
     }
+    if prep is not None:
+        out["prep"] = prep
+    return out
 
 
 def finish(state: InterviewTurnState) -> dict:
@@ -320,14 +412,18 @@ def seed(state: InterviewTurnState) -> dict:
 
 
 def route_entry(state: InterviewTurnState) -> str:
-    """mode=finish → finish；有回答 → ingest；没回答（种子调用）→ seed。"""
-    if state.get("mode") == "finish":
+    """mode=start → prep；mode=finish → finish；有回答 → ingest；否则 → seed。"""
+    mode = state.get("mode") or ""
+    if mode == "start":
+        return "prep"
+    if mode == "finish":
         return "finish"
     return "ingest" if state.get("answer") else "seed"
 
 
 def build_turn_graph():
     graph = StateGraph(InterviewTurnState)
+    graph.add_node("prep", run_prep)
     graph.add_node("ask_llm", ask_llm)
     graph.add_node("evaluate", evaluate)
     graph.add_node("route", route)
@@ -338,8 +434,9 @@ def build_turn_graph():
     graph.add_conditional_edges(
         START,
         route_entry,
-        {"seed": "seed", "ingest": "ingest", "finish": "finish"},
+        {"prep": "prep", "seed": "seed", "ingest": "ingest", "finish": "finish"},
     )
+    graph.add_edge("prep", "ask_llm")
     graph.add_edge("ingest", "evaluate")
     graph.add_edge("evaluate", "route")
     graph.add_conditional_edges("route", route_after_director, {"ask_llm": "ask_llm", "finish": "finish"})

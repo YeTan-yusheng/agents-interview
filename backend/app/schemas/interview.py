@@ -10,6 +10,8 @@ class InterviewCreate(BaseModel):
     scene: str = Field(default="job", max_length=32)
     company: str = Field(default="", max_length=120, examples=["字节跳动"])
     position: str = Field(default="", max_length=120, examples=["Python 后端工程师"])
+    jd_text: str = Field(default="", max_length=20000)
+    resume_text: str = Field(default="", max_length=20000)
     difficulty: str = Field(default="standard", max_length=16)
     rounds: list[str] = Field(default_factory=list, max_length=8)
 

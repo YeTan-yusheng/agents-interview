@@ -8,6 +8,7 @@ from langchain_core.messages import HumanMessage, SystemMessage
 from collections.abc import AsyncIterator
 
 from app.agents.interview_graph import build_interviewer_system_prompt, get_turn_graph
+from app.core.progress import STAGE_PREFIX, stage_label
 from app.core.prompt_guard import clip
 from app.core.scenes import session_rounds
 from app.exceptions import InterviewNotFoundError, InterviewCloseError, InterviewBusyError
@@ -165,6 +166,99 @@ async def start_interview(db: AsyncSession, user_id: int, payload: InterviewCrea
         interview.id, user_id, payload.scene, first_round, payload.topic,
     )
     return interview
+
+
+async def create_interview_shell(db: AsyncSession, user_id: int, payload: InterviewCreate) -> Interview:
+    """流式开场前先创建持久化会话外壳，拿到 interview_id 后立刻返回 SSE 首帧。"""
+    picked_rounds = session_rounds(payload.scene, payload.rounds)
+    first_round = picked_rounds[0]
+    interview = Interview(
+        user_id=user_id,
+        topic=payload.topic,
+        scene=payload.scene,
+        company=payload.company,
+        position=payload.position,
+        difficulty=payload.difficulty,
+        selected_rounds=",".join(picked_rounds) if payload.rounds else "",
+        current_round=first_round,
+    )
+    db.add(interview)
+    await db.commit()
+    await db.refresh(interview, attribute_names=["messages", "question_scores", "created_at"])
+    return interview
+
+
+async def stream_start_interview(
+    db: AsyncSession, interview: Interview, payload: InterviewCreate
+) -> AsyncIterator[dict]:
+    """流式会前准备 + 提问首题：产出 session / progress / token / end 事件。"""
+    yield {"type": "session", "interview_id": interview.id}
+
+    graph = get_turn_graph()
+    cfg = {"configurable": {"thread_id": str(interview.id)}}
+    picked_rounds = session_rounds(payload.scene, payload.rounds)
+    init_state = {
+        "history": [],
+        "answer": "",
+        "mode": "start",
+        "scene": payload.scene,
+        "company": payload.company,
+        "position": payload.position,
+        "topic": payload.topic,
+        "jd_text": payload.jd_text,
+        "resume_text": payload.resume_text,
+        "difficulty": payload.difficulty,
+        "rounds": picked_rounds,
+        "current_round": picked_rounds[0],
+        "round_no": 0,
+        "max_rounds": settings.max_rounds,
+        "asked_in_round": 0,
+        "followup_count": 0,
+        "ask_mode": "new",
+        "probe": None,
+        "next_action": "ask_llm",
+        "scores": [],
+        "follow_up": "",
+        "finished": False,
+        "evaluation": "",
+    }
+
+    try:
+        async for event in graph.astream_events(init_state, config=cfg, version="v2"):
+            kind = event["event"]
+            name = event.get("name") or ""
+            if kind in ("on_chain_start", "on_chain_end") and name.startswith(STAGE_PREFIX):
+                label = stage_label(name, payload.scene)
+                if label:
+                    yield {
+                        "type": "progress",
+                        "stage": name,
+                        "label": label,
+                        "state": "start" if kind == "on_chain_start" else "done",
+                    }
+            elif kind == "on_chat_model_stream" and (event.get("metadata") or {}).get("langgraph_node") == "ask_llm":
+                delta = getattr(event["data"].get("chunk"), "content", "")
+                if isinstance(delta, str) and delta:
+                    yield {"type": "token", "content": delta}
+    except Exception as exc:
+        logger.exception("会前准备流式执行失败 id=%s", interview.id)
+        if isinstance(exc, llmError):
+            yield {"type": "error", "message": str(exc)}
+        else:
+            yield {"type": "error", "message": f"会前准备失败（{type(exc).__name__}），请稍后重试"}
+        return
+
+    state = (await graph.aget_state(cfg)).values
+    sync_projection(
+        db,
+        interview,
+        state.get("history") or [],
+        scores=state.get("scores"),
+        current_round=state.get("current_round"),
+    )
+    await db.commit()
+    await db.refresh(interview, attribute_names=["messages", "question_scores"])
+    yield {"type": "end", "interview": serialize_interview(interview).model_dump(mode="json")}
 
 
 async def get_interview(db: AsyncSession, interview_id: int, user_id: int) -> Interview:

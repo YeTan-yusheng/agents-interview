@@ -49,6 +49,8 @@ export interface InterviewCreate {
   scene: string;
   company: string;
   position?: string;
+  jd_text?: string;
+  resume_text?: string;
   difficulty: Difficulty;
   rounds: string[];
 }
@@ -58,6 +60,8 @@ export interface AnswerCreate {
 }
 
 export type InterviewStreamEvent =
+  | { type: "session"; interview_id: number }
+  | { type: "progress"; stage: string; label: string; state: "start" | "done" }
   | { type: "token"; content: string }        // 面试官台词逐字增量
   | { type: "end"; interview: InterviewOut }  // 收尾：全量状态（含总评）
   | { type: "error"; message: string };       // 流内错误（HTTP 已 200）

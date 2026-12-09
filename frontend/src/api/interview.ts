@@ -28,21 +28,10 @@ export function finishInterview(id: number): Promise<InterviewOut> {
   });
 }
 
-export async function streamAnswer(
-  interviewId: number,
-  content: string,
+async function readSSE(
+  resp: Response,
   onEvent: (ev: InterviewStreamEvent) => void,
-  signal?: AbortSignal,
 ): Promise<void> {
-  const resp = await fetch(`${BASE_URL}/interview/${interviewId}/answer`, {
-    method: "POST",
-    headers: {
-      "Content-Type": "application/json",
-      ...authHeaders(),
-    },
-    body: JSON.stringify({ content } satisfies AnswerCreate),
-    signal,
-  });
   if (!resp.ok || !resp.body) {
     if (resp.status === 401) handleUnauthorized(); // 流式路径手动接回全局拦截（登出+跳登录）
     let detail = `请求失败: ${resp.status}`;
@@ -74,4 +63,61 @@ export async function streamAnswer(
   if (tail.startsWith("data: ")) {
     onEvent(JSON.parse(tail.slice(6)) as InterviewStreamEvent);
   }
+}
+
+export async function streamStartInterview(
+  data: InterviewCreate,
+  onEvent: (ev: InterviewStreamEvent) => void,
+  signal?: AbortSignal,
+): Promise<void> {
+  const resp = await fetch(`${BASE_URL}/interview/start`, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      ...authHeaders(),
+    },
+    body: JSON.stringify(data),
+    signal,
+  });
+  await readSSE(resp, onEvent);
+}
+
+export async function streamAnswer(
+  interviewId: number,
+  content: string,
+  onEvent: (ev: InterviewStreamEvent) => void,
+  signal?: AbortSignal,
+): Promise<void> {
+  const resp = await fetch(`${BASE_URL}/interview/${interviewId}/answer`, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      ...authHeaders(),
+    },
+    body: JSON.stringify({ content } satisfies AnswerCreate),
+    signal,
+  });
+  await readSSE(resp, onEvent);
+}
+
+export async function extractMaterial(file: File): Promise<{ text: string; chars: number }> {
+  const fd = new FormData();
+  fd.append("file", file);
+  const resp = await fetch(`${BASE_URL}/material/extract`, {
+    method: "POST",
+    headers: { ...authHeaders() },
+    body: fd,
+  });
+  if (!resp.ok) {
+    if (resp.status === 401) handleUnauthorized();
+    let detail = `文件解析失败 (${resp.status})`;
+    try {
+      const body = await resp.json();
+      if (typeof body.detail === "string") detail = body.detail;
+    } catch {
+      /* 响应体可能是 nginx HTML 413 */
+    }
+    throw new ApiError(resp.status, detail);
+  }
+  return resp.json() as Promise<{ text: string; chars: number }>;
 }

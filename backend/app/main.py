@@ -13,7 +13,8 @@ from app.agents.interview_graph import init_turn_graph
 from app.core.config import settings
 from app.core.db import get_db, engine, ensure_interview_schema
 from app.core.log import setup_logging
-from app.api import users, interview, scenes
+from app.core.middleware import BodySizeLimitMiddleware
+from app.api import users, interview, scenes, material
 from app.exceptions import (
     DuplicateUsernameError,
     InvalidCredentialsError,
@@ -49,10 +50,12 @@ app = FastAPI(
     lifespan=lifespan,
 )
 
+app.add_middleware(BodySizeLimitMiddleware, max_bytes=settings.max_request_bytes)
 
 app.include_router(users.router, prefix="/api")
 app.include_router(interview.router, prefix="/api")
 app.include_router(scenes.router, prefix="/api")
+app.include_router(material.router, prefix="/api")
 
 
 @app.middleware("http")

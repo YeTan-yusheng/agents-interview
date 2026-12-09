@@ -27,8 +27,14 @@ class Settings(BaseSettings):
     llm_base_url: str  # 必填。缺失启动报错
     llm_model: str = "deepseek-r1"
     llm_fast_model: str = ""
+    llm_vision_model: str = ""
     llm_timeout: int = 120
     llm_max_retries: int = 2
+    # 搜索与上传配置
+    search_provider: str = "bing"  # bing | tavily | searxng
+    bing_api_key: str = ""
+    tavily_api_key: str = ""
+    max_request_bytes: int = 12 * 1024 * 1024
     # 最大轮数
     max_rounds: int = 3
 
