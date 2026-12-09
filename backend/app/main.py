@@ -20,6 +20,7 @@ from app.exceptions import (
     llmError,
     InterviewNotFoundError,
     InterviewCloseError,
+    InterviewBusyError,
 )
 from app.models.base import Base
 
@@ -108,3 +109,8 @@ async def interview_not_found_handler(request: Request, exc: InterviewNotFoundEr
 @app.exception_handler(InterviewCloseError)
 async def interview_close_error_handler(request: Request, exc: InterviewCloseError) -> JSONResponse:
     return JSONResponse(status_code=409, content={"detail": str(exc)})
+
+
+@app.exception_handler(InterviewBusyError)
+async def interview_busy_error_handler(request: Request, exc: InterviewBusyError) -> JSONResponse:
+    return JSONResponse(status_code=429, content={"detail": str(exc)})

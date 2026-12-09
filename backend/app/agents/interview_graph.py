@@ -29,6 +29,7 @@ SCORER_PROMPT = (
 class InterviewTurnState(TypedDict):
     history: list[dict]  # LLM 方言的历史（assistant/user 已映射好）
     answer: str  # 候选人本次回答
+    mode: str  # "" 常规流程 | "finish" 手动结束直连收尾评分
     round_no: int  # 本答是第几轮
     max_rounds: int
     follow_up: str  # 面试官的追问（ask_llm 节点产出）
@@ -96,7 +97,9 @@ def seed(state: InterviewTurnState) -> dict:
 
 
 def route_entry(state: InterviewTurnState) -> str:
-    """有回答 → ingest；没回答（种子调用）→ seed。"""
+    """mode=finish → finish；有回答 → ingest；没回答（种子调用）→ seed。"""
+    if state.get("mode") == "finish":
+        return "finish"
     return "ingest" if state.get("answer") else "seed"
 
 
@@ -107,7 +110,11 @@ def build_turn_graph():
     graph.add_node("score", score)
     graph.add_node("ingest", ingest)
     graph.add_node("seed", seed)
-    graph.add_conditional_edges(START, route_entry, {"seed": "seed", "ingest": "ingest"})
+    graph.add_conditional_edges(
+        START,
+        route_entry,
+        {"seed": "seed", "ingest": "ingest", "finish": "finish"},
+    )
     graph.add_conditional_edges("ingest", route_by_round, {"ask_llm": "ask_llm", "finish": "finish"})
     graph.add_edge("seed", END)
     graph.add_edge("ask_llm", END)

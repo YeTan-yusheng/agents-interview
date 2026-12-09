@@ -35,8 +35,12 @@ services:
       mysql:
         condition: service_healthy
     environment:
-      # 容器内连服务名 mysql，不是 localhost
-      DATABASE_URL: mysql+asyncmy://root:${MYSQL_ROOT_PASSWORD}@mysql:3306/agents_interview
+      # 容器内连服务名 mysql，不是 localhost；分字段传入由 URL.create 自动转义特殊字符口令
+      MYSQL_HOST: mysql
+      MYSQL_PORT: "3306"
+      MYSQL_USER: root
+      MYSQL_PASSWORD: ${MYSQL_ROOT_PASSWORD:?请在根目录 .env 里设置 MYSQL_ROOT_PASSWORD}
+      MYSQL_DB: agents_interview
       JWT_SECRET: ${JWT_SECRET:?请在根目录 .env 里生成 JWT_SECRET}
       LLM_API_KEY: ${LLM_API_KEY:?请在根目录 .env 里设置 LLM_API_KEY}
       LLM_BASE_URL: ${LLM_BASE_URL:?请在根目录 .env 里设置 LLM_BASE_URL}

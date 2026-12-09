@@ -1,7 +1,6 @@
 from fastapi import APIRouter, Depends
 from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.db import get_db
-from fastapi.exceptions import HTTPException
 from app.services import user_service
 from app.schemas.user import UserCreate, UserOut, UserLogin, TokenOut
 from app.api.deps import get_current_user
@@ -47,22 +46,3 @@ async def login_for_token(
 async def read_me(current_user: User = Depends(get_current_user)) -> UserOut:
     """获取当前登录用户的信息"""
     return current_user
-
-
-@router.get("", response_model=list[UserOut],
-            summary="获取所有用户",
-            responses={404: {"description": "未找到用户"}})
-async def list_users(db: AsyncSession = Depends(get_db)) -> list[UserOut]:
-    """获取所有用户的信息"""
-    return await user_service.list_users(db)
-
-
-@router.get("/{user_id}", response_model=UserOut,
-            summary="获取用户信息",
-            responses={404: {"description": "用户不存在"}})
-async def get_user(user_id: int, db: AsyncSession = Depends(get_db)) -> UserOut:
-    """获取指定用户的信息"""
-    user = await user_service.get_user(db, user_id)
-    if not user:
-        raise HTTPException(status_code=404, detail="未找到用户")
-    return user

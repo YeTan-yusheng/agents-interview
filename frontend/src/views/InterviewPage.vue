@@ -1,16 +1,49 @@
 <script setup lang="ts">
-import { nextTick, onMounted, ref, watch } from "vue";
-import { fetchInterview, listInterviews, startInterview, streamAnswer } from "../api/interview";
-import type { InterviewOut, MessageOut } from "../types/interview";
+import { nextTick, onBeforeUnmount, onMounted, ref, watch } from "vue";
+import { ApiError } from "../api/client";
+import {
+  fetchInterview,
+  finishInterview,
+  listInterviews,
+  startInterview,
+  streamAnswer,
+} from "../api/interview";
+import type { InterviewOut, InterviewSummaryOut, MessageOut } from "../types/interview";
 
 const topic = ref("");
 const interview = ref<InterviewOut | null>(null);
-const streamingText = ref("");   // 流式气泡：面试官正在说的话
+const streamingText = ref(""); // 流式气泡：面试官正在说的话
 const draft = ref("");
+const creating = ref(false);
+const finishing = ref(false);
 const streaming = ref(false);
 const errorText = ref("");
-const history = ref<InterviewOut[]>([]);   // 历史面试列表（含已结束的，可回看）
+const history = ref<InterviewSummaryOut[]>([]); // 历史面试摘要列表
 const msgsEl = ref<HTMLElement | null>(null);
+let streamController: AbortController | null = null;
+
+function abortActiveStream() {
+  if (streamController) {
+    streamController.abort();
+    streamController = null;
+  }
+}
+
+function updateHistoryItem(updated: InterviewOut) {
+  const summary: InterviewSummaryOut = {
+    id: updated.id,
+    topic: updated.topic,
+    status: updated.status,
+    created_at: updated.created_at,
+    evaluation: updated.evaluation,
+  };
+  const idx = history.value.findIndex((it) => it.id === updated.id);
+  if (idx >= 0) {
+    history.value[idx] = summary;
+  } else {
+    history.value = [summary, ...history.value];
+  }
+}
 
 onMounted(async () => {
   try {
@@ -18,6 +51,10 @@ onMounted(async () => {
   } catch {
     /* 列表加载失败不阻塞开新面试；401 已由全局拦截处理 */
   }
+});
+
+onBeforeUnmount(() => {
+  abortActiveStream();
 });
 
 function fmtTime(iso: string | undefined): string {
@@ -35,24 +72,58 @@ watch(
 );
 
 function backToStart() {
+  abortActiveStream();
+  streaming.value = false;
+  streamingText.value = "";
   interview.value = null;
   errorText.value = "";
 }
 
 async function onNewInterview() {
+  const cleanTopic = topic.value.trim();
+  if (cleanTopic.length < 2 || creating.value) return;
   errorText.value = "";
-  const created = await startInterview({ topic: topic.value });
-  interview.value = created;
-  history.value = [created, ...history.value];   // 新场次进列表
+  creating.value = true;
+  try {
+    const created = await startInterview({ topic: cleanTopic });
+    interview.value = created;
+    updateHistoryItem(created);
+    topic.value = "";
+  } catch (e) {
+    errorText.value = e instanceof ApiError ? e.message : "开场失败，请稍后重试";
+  } finally {
+    creating.value = false;
+  }
 }
 
 async function selectInterview(id: number) {
   errorText.value = "";
-  interview.value = await fetchInterview(id);
+  try {
+    interview.value = await fetchInterview(id);
+  } catch (e) {
+    errorText.value = e instanceof ApiError ? e.message : "加载历史面试失败";
+  }
+}
+
+async function onFinish() {
+  if (!interview.value || interview.value.status !== "ongoing" || streaming.value || finishing.value) {
+    return;
+  }
+  errorText.value = "";
+  finishing.value = true;
+  try {
+    const ended = await finishInterview(interview.value.id);
+    interview.value = ended;
+    updateHistoryItem(ended);
+  } catch (e) {
+    errorText.value = e instanceof ApiError ? e.message : "结束面试失败，请稍后重试";
+  } finally {
+    finishing.value = false;
+  }
 }
 
 async function onSend() {
-  if (!interview.value || !draft.value.trim() || streaming.value) return;
+  if (!interview.value || !draft.value.trim() || streaming.value || finishing.value) return;
   const content = draft.value.trim();
   draft.value = "";
   streaming.value = true;
@@ -68,21 +139,37 @@ async function onSend() {
     } as MessageOut],
   };
 
+  abortActiveStream();
+  const controller = new AbortController();
+  streamController = controller;
+
   try {
-    await streamAnswer(interview.value.id, content, (ev) => {
-      if (ev.type === "token") {
-        streamingText.value += ev.content;
-      } else if (ev.type === "end") {
-        interview.value = ev.interview;   // 全量覆盖 = 唯一事实
-        streamingText.value = "";
-      } else {
-        errorText.value = ev.message;
-        streamingText.value = "";
-      }
-    });
-  } catch {
-    errorText.value = "连接中断，请稍后重试";
+    await streamAnswer(
+      interview.value.id,
+      content,
+      (ev) => {
+        if (ev.type === "token") {
+          streamingText.value += ev.content;
+        } else if (ev.type === "end") {
+          interview.value = ev.interview; // 全量覆盖 = 唯一事实
+          updateHistoryItem(ev.interview);
+          streamingText.value = "";
+        } else {
+          errorText.value = ev.message;
+          streamingText.value = "";
+        }
+      },
+      controller.signal,
+    );
+  } catch (e) {
+    if (e instanceof DOMException && e.name === "AbortError") {
+      return;
+    }
+    errorText.value = e instanceof ApiError ? e.message : "连接中断，请稍后重试";
   } finally {
+    if (streamController === controller) {
+      streamController = null;
+    }
     streaming.value = false;
   }
 }
@@ -96,10 +183,14 @@ async function onSend() {
       <p class="sub">输入应聘方向，面试官将结合你的回答持续追问</p>
 
       <div class="field new-row">
-        <input v-model="topic" class="input" placeholder="应聘方向，如：Python 后端开发"
+        <input v-model="topic" class="input" :disabled="creating" placeholder="应聘方向，如：Python 后端开发"
                @keyup.enter="onNewInterview" />
-        <button class="btn btn-primary" :disabled="topic.trim().length < 2">开新面试</button>
+        <button class="btn btn-primary" :disabled="creating || topic.trim().length < 2" @click="onNewInterview">
+          {{ creating ? "准备中…" : "开新面试" }}
+        </button>
       </div>
+
+      <p v-if="errorText" class="err">{{ errorText }}</p>
 
       <template v-if="history.length">
         <h4 class="hist-title">或继续历史面试</h4>
@@ -124,6 +215,14 @@ async function onSend() {
             {{ interview.status === "ongoing" ? "进行中" : "已结束" }}
           </span>
         </div>
+        <button
+          v-if="interview.status === 'ongoing'"
+          class="btn btn-ghost finish-btn"
+          :disabled="streaming || finishing"
+          @click="onFinish"
+        >
+          {{ finishing ? "收尾中…" : "结束面试" }}
+        </button>
       </header>
 
       <div ref="msgsEl" class="msgs">
@@ -219,7 +318,8 @@ async function onSend() {
   border-bottom: 1px solid var(--border);
 }
 .back { padding: 6px 12px; }
-.iv-title { display: flex; align-items: center; gap: 10px; min-width: 0; }
+.iv-title { display: flex; align-items: center; gap: 10px; min-width: 0; flex: 1; }
+.finish-btn { padding: 6px 12px; font-size: 13px; white-space: nowrap; }
 .iv-topic { font-weight: 600; font-size: 17px; }
 .pill {
   font-size: 12px;

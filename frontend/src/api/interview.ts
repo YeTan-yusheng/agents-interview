@@ -1,5 +1,11 @@
-import type {InterviewCreate, InterviewOut, AnswerCreate, InterviewStreamEvent} from "../types/interview.ts";
-import {ApiError, request, authHeaders, handleUnauthorized, BASE_URL} from "./client.ts";
+import type {
+  InterviewCreate,
+  InterviewOut,
+  InterviewSummaryOut,
+  AnswerCreate,
+  InterviewStreamEvent,
+} from "../types/interview.ts";
+import { ApiError, request, authHeaders, handleUnauthorized, BASE_URL } from "./client.ts";
 
 export function startInterview(data: InterviewCreate): Promise<InterviewOut> {
   return request<InterviewOut>("/interview", {
@@ -12,15 +18,21 @@ export function fetchInterview(id: number): Promise<InterviewOut> {
   return request<InterviewOut>(`/interview/${id}`);
 }
 
-export function listInterviews(): Promise<InterviewOut[]> {
-  return request<InterviewOut[]>("/interview");
+export function listInterviews(limit = 20, offset = 0): Promise<InterviewSummaryOut[]> {
+  return request<InterviewSummaryOut[]>(`/interview?limit=${limit}&offset=${offset}`);
 }
 
+export function finishInterview(id: number): Promise<InterviewOut> {
+  return request<InterviewOut>(`/interview/${id}/finish`, {
+    method: "POST",
+  });
+}
 
 export async function streamAnswer(
   interviewId: number,
   content: string,
   onEvent: (ev: InterviewStreamEvent) => void,
+  signal?: AbortSignal,
 ): Promise<void> {
   const resp = await fetch(`${BASE_URL}/interview/${interviewId}/answer`, {
     method: "POST",
@@ -29,10 +41,18 @@ export async function streamAnswer(
       ...authHeaders(),
     },
     body: JSON.stringify({ content } satisfies AnswerCreate),
+    signal,
   });
   if (!resp.ok || !resp.body) {
-    if (resp.status === 401) handleUnauthorized();   // 流式路径手动接回全局拦截（登出+跳登录）
-    throw new ApiError(resp.status, "请求失败");
+    if (resp.status === 401) handleUnauthorized(); // 流式路径手动接回全局拦截（登出+跳登录）
+    let detail = `请求失败: ${resp.status}`;
+    try {
+      const body = await resp.json();
+      if (typeof body.detail === "string") detail = body.detail;
+    } catch {
+      /* 响应体不是 JSON 时忽略，用默认提示 */
+    }
+    throw new ApiError(resp.status, detail);
   }
 
   const reader = resp.body.getReader();
@@ -42,11 +62,16 @@ export async function streamAnswer(
     const { done, value } = await reader.read();
     if (done) break;
     buf += decoder.decode(value, { stream: true });
-    const parts = buf.split("\n\n");      // 帧以空行分隔
-    buf = parts.pop() ?? "";              // 尾段可能不完整，留到下一轮拼
+    const parts = buf.split("\n\n"); // 帧以空行分隔
+    buf = parts.pop() ?? ""; // 尾段可能不完整，留到下一轮拼
     for (const p of parts) {
-      if (!p.startsWith("data: ")) continue;
-      onEvent(JSON.parse(p.slice(6)) as InterviewStreamEvent);
+      const line = p.trim();
+      if (!line.startsWith("data: ")) continue;
+      onEvent(JSON.parse(line.slice(6)) as InterviewStreamEvent);
     }
+  }
+  const tail = buf.trim();
+  if (tail.startsWith("data: ")) {
+    onEvent(JSON.parse(tail.slice(6)) as InterviewStreamEvent);
   }
 }

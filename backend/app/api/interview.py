@@ -4,9 +4,10 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from fastapi.responses import StreamingResponse
 
 from app.api.deps import get_current_user, get_db
+from app.exceptions import InterviewBusyError
 from app.models.user import User
 from app.services import interview_service
-from app.schemas.interview import InterviewOut, InterviewCreate,AnswerCreate
+from app.schemas.interview import InterviewOut, InterviewSummaryOut, InterviewCreate, AnswerCreate
 
 router = APIRouter(prefix="/interview", tags=["面试"])
 
@@ -33,14 +34,20 @@ async def read_interview(
     return await interview_service.get_interview(db, interview_id, current_user.id)
 
 
-@router.get("", response_model=list[InterviewOut],
+@router.get("", response_model=list[InterviewSummaryOut],
             summary="获取用户所有面试会话（需要登录）。")
 async def list_interviews(
+        limit: int = 20,
+        offset: int = 0,
         current_user: User = Depends(get_current_user),
         db: AsyncSession = Depends(get_db)
-) -> list[InterviewOut]:
-    """获取用户所有面试会话（需要登录）。"""
-    return await interview_service.list_interviews(db, current_user.id)
+) -> list[InterviewSummaryOut]:
+    """获取用户所有面试会话摘要（按时间倒序分页）。"""
+    safe_limit = max(1, min(limit, 50))
+    safe_offset = max(0, offset)
+    return await interview_service.list_interviews(
+        db, current_user.id, limit=safe_limit, offset=safe_offset
+    )
 
 
 @router.post("/{interview_id}/answer",
@@ -54,10 +61,15 @@ async def answer_interview(
     """提交回答并获得面试官的追问（需要登录）。"""
     interview = await interview_service.get_interview(db, interview_id, current_user.id)
     interview_service.assert_ongoing(interview)
+    if not interview_service.claim_interview_stream(interview.id):
+        raise InterviewBusyError()
 
     async def sse():
-        async for chunk in interview_service.stream_answer(db, interview, payload.content):
-            yield f"data: {json.dumps(chunk, ensure_ascii=False)}\n\n"
+        try:
+            async for chunk in interview_service.stream_answer(db, interview, payload.content):
+                yield f"data: {json.dumps(chunk, ensure_ascii=False)}\n\n"
+        finally:
+            interview_service.release_interview_stream(interview.id)
 
     return StreamingResponse(sse(), media_type="text/event-stream")
 

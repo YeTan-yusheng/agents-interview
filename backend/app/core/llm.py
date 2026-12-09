@@ -13,5 +13,7 @@ def get_model() -> ChatOpenAI:
             api_key=settings.llm_api_key,
             base_url=settings.llm_base_url,
             temperature=0.7,
+            timeout=settings.llm_timeout,
+            max_retries=settings.llm_max_retries,
         )
     return _model

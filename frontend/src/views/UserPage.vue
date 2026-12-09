@@ -3,11 +3,11 @@ import { computed, onMounted, ref } from "vue";
 import { useRouter } from "vue-router";
 import { useAuthStore } from "../stores/auth";
 import { listInterviews } from "../api/interview";
-import type { InterviewOut } from "../types/interview";
+import type { InterviewSummaryOut } from "../types/interview";
 
 const router = useRouter();
 const auth = useAuthStore();
-const interviews = ref<InterviewOut[]>([]);
+const interviews = ref<InterviewSummaryOut[]>([]);
 
 const total = computed(() => interviews.value.length);
 const ongoing = computed(() => interviews.value.filter(i => i.status === "ongoing").length);

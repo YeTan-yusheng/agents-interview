@@ -17,7 +17,3 @@ export function login(data: LoginRequest): Promise<TokenResponse> {
 export function fetchMe(): Promise<User> {
   return request<User>("/users/me");
 }
-
-export function listUsers(): Promise<User[]> {
-  return request<User[]>("/users");
-}

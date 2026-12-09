@@ -6,8 +6,8 @@ from sqlalchemy.orm import selectinload
 from langchain_core.messages import HumanMessage, SystemMessage
 from collections.abc import AsyncIterator
 
-from app.agents.interview_graph import get_turn_graph, generate_evaluation, SYSTEM_PROMPT
-from app.exceptions import InterviewNotFoundError, InterviewCloseError
+from app.agents.interview_graph import get_turn_graph, SYSTEM_PROMPT
+from app.exceptions import InterviewNotFoundError, InterviewCloseError, InterviewBusyError
 from app.models.interview import Interview, Message, STATUS_COMPLETED, STATUS_ONGOING
 from app.core.llm import get_model
 from app.core.config import settings
@@ -22,6 +22,29 @@ ROLE_CANDIDATE = "candidate"
 MAX_HISTORY = 20
 
 _ROLE_BY_HISTORY = {"assistant": ROLE_INTERVIEWER, "user": ROLE_CANDIDATE}
+
+# 进程内会话流互斥：同一场面试同时只允许一条图执行流（回答或结束），避免并发写坏 checkpoint
+_STREAM_STALE_SEC = 1800.0
+_claimed_interviews: dict[int, float] = {}
+
+
+def claim_interview_stream(interview_id: int) -> bool:
+    now = time.monotonic()
+    for iid in [k for k, t in _claimed_interviews.items() if now - t > _STREAM_STALE_SEC]:
+        _claimed_interviews.pop(iid, None)
+    if interview_id in _claimed_interviews:
+        return False
+    _claimed_interviews[interview_id] = now
+    return True
+
+
+def release_interview_stream(interview_id: int) -> None:
+    _claimed_interviews.pop(interview_id, None)
+
+
+def reset_stream_claims() -> None:
+    """测试清理用：清空所有进程内流占用标记。"""
+    _claimed_interviews.clear()
 
 
 def sync_projection(db: AsyncSession, interview: Interview, history: list[dict]) -> None:
@@ -42,6 +65,7 @@ async def start_interview(db: AsyncSession, user_id: int, topic: str) -> Intervi
     await graph.ainvoke({
         "history": [{"role": "assistant", "content": question}],
         "answer": "",
+        "mode": "",
         "round_no": 0,
         "max_rounds": settings.max_rounds,
         "follow_up": "",
@@ -73,15 +97,18 @@ async def get_interview(db: AsyncSession, interview_id: int, user_id: int) -> In
     return interview
 
 
-async def list_interviews(db: AsyncSession, user_id: int) -> list[Interview]:
+async def list_interviews(
+    db: AsyncSession, user_id: int, limit: int = 20, offset: int = 0
+) -> list[Interview]:
     interviews = await db.execute(
         select(Interview)
-        .options(selectinload(Interview.messages))
         .where(Interview.user_id == user_id)
+        .order_by(Interview.id.desc())
+        .offset(offset)
+        .limit(limit)
     )
 
-    interviews_list = interviews.scalars().all()
-    return interviews_list
+    return list(interviews.scalars().all())
 
 
 async def generate_question(topic: str) -> str:
@@ -98,8 +125,31 @@ async def generate_question(topic: str) -> str:
 
     duration_ms = (time.perf_counter() - start) * 1000
     question = (resp.content or "").strip()
+    logger.info("生成首题完成 topic=%s duration=%.0fms", topic, duration_ms)
 
-    return question.strip()
+    return question
+
+
+async def _ensure_seeded(graph, cfg: dict, interview: Interview) -> None:
+    """老对话/缺失 checkpoint 时从 DB 补种初始状态。"""
+    snap = await graph.aget_state(cfg)
+    if snap.values:
+        return
+    history = [
+        {"role": "assistant" if m.role == ROLE_INTERVIEWER else "user", "content": m.content}
+        for m in interview.messages[-MAX_HISTORY:]
+    ]
+    round_no = sum(1 for m in interview.messages if m.role == ROLE_CANDIDATE)
+    await graph.ainvoke({
+        "history": history,
+        "answer": "",
+        "mode": "",
+        "round_no": round_no,
+        "max_rounds": settings.max_rounds,
+        "follow_up": "",
+        "finished": False,
+        "evaluation": "",
+    }, config=cfg)
 
 
 async def stream_answer(db: AsyncSession, interview: Interview, content: str) -> AsyncIterator[dict]:
@@ -107,27 +157,10 @@ async def stream_answer(db: AsyncSession, interview: Interview, content: str) ->
     graph = get_turn_graph()
     cfg = {"configurable": {"thread_id": str(interview.id)}}
 
-    # 老对话补种
-    snap = await graph.aget_state(cfg)
-
-    if not snap.values:
-        history = [
-            {"role": "assistant" if m.role == ROLE_INTERVIEWER else "user", "content": m.content}
-            for m in interview.messages[-MAX_HISTORY:]
-        ]
-        round_no = sum(1 for m in interview.messages if m.role == ROLE_CANDIDATE)
-        await graph.ainvoke({
-            "history": history,
-            "answer": "",
-            "round_no": round_no,
-            "max_rounds": settings.max_rounds,
-            "follow_up": "",
-            "finished": False,
-            "evaluation": "",
-        }, config=cfg)
+    await _ensure_seeded(graph, cfg, interview)
 
     try:
-        async for event in graph.astream_events({"answer": content, }, config=cfg, version="v2"):
+        async for event in graph.astream_events({"answer": content, "mode": ""}, config=cfg, version="v2"):
             if event["event"] != "on_chat_model_stream":
                 continue
             if event.get("metadata", {}).get("langgraph_node") != "ask_llm":
@@ -161,22 +194,28 @@ async def stream_answer(db: AsyncSession, interview: Interview, content: str) ->
 
 async def finish_interview(db: AsyncSession, interview_id: int, user_id: int) -> Interview:
     interview = await get_interview(db, interview_id, user_id)
-    if interview.status != STATUS_ONGOING:
-        logger.warning("面试已经结束 id=%s", interview_id)
-        raise InterviewCloseError()
+    assert_ongoing(interview)
 
-    history = [
-        {"role": "assistant" if i.role == ROLE_INTERVIEWER else "user", "content": i.content}
-        for i in interview.messages[-MAX_HISTORY:]
-    ]
+    if not claim_interview_stream(interview.id):
+        raise InterviewBusyError("上一条回答还在处理中，请稍候再结束")
 
-    interview.status = STATUS_COMPLETED
-    interview.evaluation = await generate_evaluation(history)
+    try:
+        graph = get_turn_graph()
+        cfg = {"configurable": {"thread_id": str(interview.id)}}
+        await _ensure_seeded(graph, cfg, interview)
 
-    await db.commit()
-    await db.refresh(interview, attribute_names=["messages"])
-    logger.info("面试完成 id=%s user_id=%s evaluation=%s", interview_id, user_id, interview.evaluation)
-    return interview
+        state = await graph.ainvoke({"answer": "", "mode": "finish"}, config=cfg)
+
+        sync_projection(db, interview, state["history"])
+        interview.status = STATUS_COMPLETED
+        interview.evaluation = state["evaluation"]
+
+        await db.commit()
+        await db.refresh(interview, attribute_names=["messages"])
+        logger.info("面试完成 id=%s user_id=%s", interview_id, user_id)
+        return interview
+    finally:
+        release_interview_stream(interview.id)
 
 
 def assert_ongoing(interview: Interview) -> None:

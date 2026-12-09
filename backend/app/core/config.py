@@ -1,12 +1,19 @@
+from pydantic import model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
+from sqlalchemy.engine import URL
 
 
 class Settings(BaseSettings):
     # 应用配置
     app_name: str = "agents-interview"
     debug: bool = False
-    # 数据库配置
-    database_url: str # 必填。缺失启动报错
+    # 数据库配置：优先使用 database_url；未提供时按 mysql_* 字段通过 URL.create 安全构造（自动转义特殊字符密码）
+    database_url: str = ""
+    mysql_host: str = ""
+    mysql_port: int = 3306
+    mysql_user: str = "root"
+    mysql_password: str = ""
+    mysql_db: str = "agents_interview"
     # 日志配置
     log_level: str = "INFO"
     # JWT配置
@@ -16,13 +23,30 @@ class Settings(BaseSettings):
     # 测试数据库配置
     test_database_url: str = ""
     # LLM配置
-    llm_api_key: str # 必填。缺失启动报错
-    llm_base_url: str # 必填。缺失启动报错
+    llm_api_key: str  # 必填。缺失启动报错
+    llm_base_url: str  # 必填。缺失启动报错
     llm_model: str = "deepseek-r1"
+    llm_timeout: int = 120
+    llm_max_retries: int = 2
     # 最大轮数
     max_rounds: int = 3
 
-    model_config = SettingsConfigDict(env_file=".env", env_file_encoding="utf-8")
+    model_config = SettingsConfigDict(env_file=".env", env_file_encoding="utf-8", extra="ignore")
+
+    @model_validator(mode="after")
+    def _assemble_database_url(self) -> "Settings":
+        if not self.database_url:
+            if not self.mysql_host:
+                raise ValueError("必须配置 DATABASE_URL 或 MYSQL_HOST")
+            self.database_url = URL.create(
+                "mysql+asyncmy",
+                username=self.mysql_user,
+                password=self.mysql_password,
+                host=self.mysql_host,
+                port=self.mysql_port,
+                database=self.mysql_db,
+            ).render_as_string(hide_password=False)
+        return self
 
 
 settings = Settings()

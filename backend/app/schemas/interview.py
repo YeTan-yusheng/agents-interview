@@ -16,15 +16,18 @@ class MessageOut(BaseModel):
     model_config = {"from_attributes": True}
 
 
-class InterviewOut(BaseModel):
+class InterviewSummaryOut(BaseModel):
     id: int
     topic: str
     status: str
     created_at: datetime
-    messages: list[MessageOut] = []
     evaluation: str | None = None
 
     model_config = {"from_attributes": True}
+
+
+class InterviewOut(InterviewSummaryOut):
+    messages: list[MessageOut] = []
 
 
 class AnswerCreate(BaseModel):

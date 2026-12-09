@@ -21,3 +21,9 @@ class InterviewNotFoundError(Exception):
 class InterviewCloseError(Exception):
     def __init__(self) -> None:
         super().__init__("这场面试已经结束了")
+
+
+class InterviewBusyError(Exception):
+    def __init__(self, message: str = "上一条回答还在处理中，请稍候") -> None:
+        super().__init__(message)
+

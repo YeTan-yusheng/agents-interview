@@ -5,12 +5,15 @@ export interface MessageOut {
   created_at: string;
 }
 
-export interface InterviewOut {
+export interface InterviewSummaryOut {
   id: number;
   topic: string;
   status: string;
   created_at: string;
-  evaluation: string | null;   // 新增：整场结束后的总评
+  evaluation: string | null;
+}
+
+export interface InterviewOut extends InterviewSummaryOut {
   messages: MessageOut[];
 }
 
@@ -21,17 +24,6 @@ export interface InterviewCreate {
 export interface AnswerCreate {
   content: string;
 }
-
-export interface InterviewOut {
-  id: number;
-  topic: string;
-  status: string;
-  created_at: string;
-  evaluation: string | null;   // 新增：整场结束后的总评
-  messages: MessageOut[];
-}
-
-
 
 export type InterviewStreamEvent =
   | { type: "token"; content: string }        // 面试官台词逐字增量

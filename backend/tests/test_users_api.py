@@ -48,3 +48,12 @@ async def test_login_wrong_password(client):
 
     # 测试用户名不存在和密码错误返回相同错误信息
     assert resp.json()["detail"] == password_error
+
+
+async def test_public_user_listing_removed(client):
+    """未鉴权的用户列表与单用户查询接口已下线，避免匿名拖库。"""
+    resp_list = await client.get("/api/users")
+    assert resp_list.status_code in (404, 405)
+
+    resp_single = await client.get("/api/users/1")
+    assert resp_single.status_code == 404
