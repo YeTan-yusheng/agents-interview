@@ -11,12 +11,14 @@ import {
   streamStartInterview,
 } from "../api/interview";
 import { DIFFICULTY_OPTIONS, useScenesStore } from "../stores/scenes";
+import { useSpeech } from "../composables/useSpeech";
 import type { InterviewOut, InterviewSummaryOut, MessageOut } from "../types/interview";
 import type { Difficulty } from "../types/scene";
 
 const route = useRoute();
 const router = useRouter();
 const scenesStore = useScenesStore();
+const speech = useSpeech();
 
 const selectedScene = ref("job");
 const company = ref("");
@@ -93,6 +95,7 @@ function updateHistoryItem(updated: InterviewOut) {
 
 onMounted(async () => {
   await scenesStore.ensureLoaded();
+  void speech.probe();
   selectScene(selectedScene.value);
   const resumeId = Number(route.query.resume);
   if (resumeId > 0) {
@@ -107,7 +110,48 @@ onMounted(async () => {
 
 onBeforeUnmount(() => {
   abortActiveStream();
+  speech.stopAudio();
 });
+
+function autoSpeakLatestQuestion(iv: InterviewOut) {
+  if (!speech.enabled.value || !speech.autoSpeak.value) return;
+  const msgs = iv.messages || [];
+  if (!msgs.length) return;
+  const lastIdx = msgs.length - 1;
+  const last = msgs[lastIdx];
+  if (last.role === "interviewer" && last.content) {
+    void speech.speak(last.content, iv.scene, last.round || iv.current_round, lastIdx);
+  }
+}
+
+async function handleTranscribedBlob(blob: Blob | null) {
+  if (!blob) {
+    speech.micError.value = "没有录到声音，请再试一次";
+    return;
+  }
+  try {
+    const text = await speech.transcribe(blob);
+    if (!text) {
+      speech.micError.value = "没听清，请重说一次或改用文字输入";
+      return;
+    }
+    draft.value = draft.value.trim() ? `${draft.value.trimEnd()} ${text}` : text;
+  } catch (e) {
+    speech.micError.value = e instanceof ApiError ? e.message : "语音识别失败";
+  }
+}
+
+async function onBeginRecord() {
+  speech.stopAudio();
+  await speech.startRecording((autoBlob) => {
+    void handleTranscribedBlob(autoBlob);
+  });
+}
+
+async function onFinishRecord() {
+  const blob = await speech.stopRecording();
+  await handleTranscribedBlob(blob);
+}
 
 function fmtTime(iso: string | undefined): string {
   return iso ? iso.slice(11, 16) : "";
@@ -125,6 +169,7 @@ watch(
 
 function backToStart() {
   abortActiveStream();
+  speech.stopAudio();
   creating.value = false;
   streaming.value = false;
   streamingText.value = "";
@@ -229,6 +274,7 @@ async function onNewInterview() {
           position.value = "";
           jdText.value = "";
           resumeText.value = "";
+          autoSpeakLatestQuestion(ev.interview);
         } else if (ev.type === "error") {
           errorText.value = ev.message;
           streamingText.value = "";
@@ -316,6 +362,7 @@ async function onSend() {
           interview.value = ev.interview; // 全量覆盖 = 唯一事实
           updateHistoryItem(ev.interview);
           streamingText.value = "";
+          autoSpeakLatestQuestion(ev.interview);
         } else if (ev.type === "error") {
           errorText.value = ev.message;
           streamingText.value = "";
@@ -510,6 +557,14 @@ async function onSend() {
           </span>
         </div>
         <button
+          v-if="speech.enabled.value"
+          class="btn btn-ghost finish-btn"
+          type="button"
+          @click="speech.toggleAutoSpeak()"
+        >
+          {{ speech.autoSpeak.value ? "自动朗读：开" : "自动朗读：关" }}
+        </button>
+        <button
           v-if="interview.status === 'ongoing'"
           class="btn btn-ghost finish-btn"
           :disabled="streaming || finishing"
@@ -545,7 +600,7 @@ async function onSend() {
           </div>
         </div>
 
-        <div v-for="m in interview.messages" :key="m.id"
+        <div v-for="(m, idx) in interview.messages" :key="m.id"
              class="row" :class="m.role === 'interviewer' ? 'row-l' : 'row-r'">
           <div class="bubble" :class="m.role">
             <div class="meta">
@@ -555,6 +610,14 @@ async function onSend() {
               <span v-if="m.role === 'interviewer' && m.is_followup" class="fu-tag">
                 追问{{ m.probe_focus && m.probe_focus !== '无' ? ` · ${m.probe_focus}` : '' }}
               </span>
+              <button
+                v-if="speech.enabled.value && m.role === 'interviewer'"
+                type="button"
+                class="speak-btn"
+                @click="speech.toggleSpeak(m.content, interview.scene, m.round || interview.current_round, idx)"
+              >
+                {{ speech.pendingIdx.value === idx ? "合成中…" : speech.playingIdx.value === idx ? "停止" : "朗读" }}
+              </button>
               <span class="time">{{ fmtTime(m.created_at) }}</span>
             </div>
             {{ m.content }}
@@ -607,14 +670,50 @@ async function onSend() {
       </div>
 
       <p v-if="errorText" class="err">{{ errorText }}</p>
+      <p v-if="speech.micError.value || speech.ttsError.value" class="err">
+        {{ speech.micError.value || speech.ttsError.value }}
+      </p>
 
-      <div class="inputbar" v-if="interview.status === 'ongoing'">
-        <input v-model="draft" class="input" :disabled="streaming"
-               @keyup.enter="onSend" placeholder="写下你的回答…" />
-        <button class="btn btn-primary send" @click="onSend"
-                :disabled="streaming || !draft.trim()">
-          {{ streaming ? "思考中…" : "发送" }}
-        </button>
+      <div v-if="interview.status === 'ongoing'" class="inputbar">
+        <template v-if="speech.recording.value || speech.transcribing.value">
+          <div class="rec-bar">
+            <span class="rec-dot" />
+            <span>{{ speech.transcribing.value ? "正在转写文字…" : `录音中 ${speech.mmss.value} / 02:00` }}</span>
+          </div>
+          <button
+            v-if="speech.recording.value"
+            type="button"
+            class="btn btn-primary"
+            @click="onFinishRecord"
+          >
+            停止并识别
+          </button>
+          <button
+            v-if="speech.recording.value"
+            type="button"
+            class="btn btn-ghost"
+            @click="speech.cancelRecording()"
+          >
+            取消
+          </button>
+        </template>
+        <template v-else>
+          <input v-model="draft" class="input" :disabled="streaming"
+                 @keyup.enter="onSend" placeholder="写下你的回答…" />
+          <button
+            v-if="speech.enabled.value"
+            type="button"
+            class="btn btn-ghost"
+            :disabled="streaming || finishing"
+            @click="onBeginRecord"
+          >
+            语音
+          </button>
+          <button class="btn btn-primary send" @click="onSend"
+                  :disabled="streaming || !draft.trim()">
+            {{ streaming ? "思考中…" : "发送" }}
+          </button>
+        </template>
       </div>
       <p v-else class="hint ended-hint">本场已结束，回到开场面板可查看历史与总评</p>
     </template>
@@ -920,6 +1019,35 @@ async function onSend() {
   font-weight: 700;
 }
 .prep-item.done .prep-dot { background: var(--ok); color: #fff; }
+.speak-btn {
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--text-2);
+  font-size: 11px;
+  padding: 1px 7px;
+  border-radius: 999px;
+  cursor: pointer;
+}
+.speak-btn:hover { border-color: var(--primary); color: var(--primary); }
+.rec-bar {
+  flex: 1;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 9px 13px;
+  border: 1px solid var(--danger);
+  border-radius: var(--radius-sm);
+  background: var(--surface);
+  font-size: 14px;
+  color: var(--danger);
+}
+.rec-dot {
+  width: 9px;
+  height: 9px;
+  border-radius: 50%;
+  background: var(--danger);
+  animation: blink 1s ease-in-out infinite;
+}
 
 /* --- 输入区 --- */
 .err { text-align: center; }

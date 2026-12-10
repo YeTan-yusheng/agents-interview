@@ -35,6 +35,11 @@ class Settings(BaseSettings):
     bing_api_key: str = ""
     tavily_api_key: str = ""
     max_request_bytes: int = 12 * 1024 * 1024
+    # 语音配置（未填 speech_api_key 时自动降级为纯文字模式）
+    speech_api_key: str = ""
+    speech_base_url: str = "https://dashscope.aliyuncs.com/compatible-mode/v1"
+    asr_model: str = "qwen3-omni-flash"
+    tts_model: str = "qwen3-tts-flash"
     # 最大轮数
     max_rounds: int = 3
 

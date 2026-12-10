@@ -14,7 +14,8 @@ from app.core.config import settings
 from app.core.db import get_db, engine, ensure_interview_schema
 from app.core.log import setup_logging
 from app.core.middleware import BodySizeLimitMiddleware
-from app.api import users, interview, scenes, material
+from app.api import users, interview, scenes, material, speech
+from app.services.speech import close_speech_client
 from app.exceptions import (
     DuplicateUsernameError,
     InvalidCredentialsError,
@@ -39,7 +40,10 @@ async def lifespan(app: FastAPI):
     os.makedirs("data",exist_ok=True)
     async with AsyncSqliteSaver.from_conn_string("data/checkpoints.db") as saver:
         await init_turn_graph(saver)
-        yield
+        try:
+            yield
+        finally:
+            await close_speech_client()
 
 
 app = FastAPI(
@@ -56,6 +60,7 @@ app.include_router(users.router, prefix="/api")
 app.include_router(interview.router, prefix="/api")
 app.include_router(scenes.router, prefix="/api")
 app.include_router(material.router, prefix="/api")
+app.include_router(speech.router, prefix="/api")
 
 
 @app.middleware("http")
