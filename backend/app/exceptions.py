@@ -27,3 +27,20 @@ class InterviewBusyError(Exception):
     def __init__(self, message: str = "上一条回答还在处理中，请稍候") -> None:
         super().__init__(message)
 
+
+class AuthError(Exception):
+    def __init__(self, message: str, status_code: int = 400) -> None:
+        self.status_code = status_code
+        super().__init__(message)
+
+
+class EmailUnverifiedError(Exception):
+    def __init__(self, message: str = "邮箱尚未验证，请先完成邮箱验证") -> None:
+        super().__init__(message)
+
+
+class QuotaExceededError(Exception):
+    def __init__(self, message: str = "已达到当前账号的面试创建上限") -> None:
+        super().__init__(message)
+
+

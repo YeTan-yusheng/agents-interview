@@ -43,6 +43,27 @@ class Settings(BaseSettings):
     # 最大轮数
     max_rounds: int = 3
 
+    # 账号安全、配额与管理员白名单
+    admin_usernames: str = ""
+    max_interviews_per_user: int = 30
+    require_email_verification: bool = False
+    auth_rate_window_sec: int = 300
+    auth_rate_max_attempts: int = 8
+    email_code_ttl_minutes: int = 10
+    email_code_resend_seconds: int = 60
+
+    # SMTP 邮件配置（未配置 mail_host 时开发模式下直接返回 dev_code 便于测试）
+    mail_host: str = ""
+    mail_port: int = 465
+    mail_username: str = ""
+    mail_password: str = ""
+    mail_from: str = ""
+    mail_ssl_tls: bool = True
+
+    @property
+    def admin_usernames_set(self) -> set[str]:
+        return {item.strip().lower() for item in self.admin_usernames.split(",") if item.strip()}
+
     model_config = SettingsConfigDict(env_file=".env", env_file_encoding="utf-8", extra="ignore")
 
     @model_validator(mode="after")

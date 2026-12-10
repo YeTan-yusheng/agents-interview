@@ -1,7 +1,7 @@
 import json
 import logging
 import time
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 from langchain_core.messages import HumanMessage, SystemMessage
@@ -13,7 +13,7 @@ from app.agents.interview_graph import build_interviewer_system_prompt, delete_t
 from app.core.progress import STAGE_PREFIX, stage_label
 from app.core.prompt_guard import clip
 from app.core.scenes import session_rounds
-from app.exceptions import InterviewNotFoundError, InterviewCloseError, InterviewBusyError
+from app.exceptions import InterviewNotFoundError, InterviewCloseError, InterviewBusyError, QuotaExceededError
 from app.models.interview import Interview, Message, QuestionScore, STATUS_COMPLETED, STATUS_ONGOING
 from app.core.llm import get_model
 from app.core.config import settings
@@ -110,7 +110,19 @@ def sync_projection(
         interview.current_round = current_round
 
 
+async def assert_interview_quota(db: AsyncSession, user_id: int) -> None:
+    limit = settings.max_interviews_per_user
+    if limit <= 0:
+        return
+    total = await db.scalar(
+        select(func.count()).select_from(Interview).where(Interview.user_id == user_id)
+    )
+    if (total or 0) >= limit:
+        raise QuotaExceededError(f"每个账号最多创建 {limit} 场面试，请先清理历史记录")
+
+
 async def start_interview(db: AsyncSession, user_id: int, payload: InterviewCreate) -> Interview:
+    await assert_interview_quota(db, user_id)
     picked_rounds = session_rounds(payload.scene, payload.rounds)
     first_round = picked_rounds[0]
     interview = Interview(
@@ -182,6 +194,7 @@ async def start_interview(db: AsyncSession, user_id: int, payload: InterviewCrea
 
 async def create_interview_shell(db: AsyncSession, user_id: int, payload: InterviewCreate) -> Interview:
     """流式开场前先创建持久化会话外壳，拿到 interview_id 后立刻返回 SSE 首帧。"""
+    await assert_interview_quota(db, user_id)
     picked_rounds = session_rounds(payload.scene, payload.rounds)
     first_round = picked_rounds[0]
     interview = Interview(

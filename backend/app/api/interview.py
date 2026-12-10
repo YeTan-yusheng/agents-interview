@@ -4,6 +4,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from fastapi.responses import StreamingResponse
 
 from app.api.deps import get_current_user, get_db
+from app.core import throttle
 from app.exceptions import InterviewBusyError
 from app.models.user import User
 from app.services import interview_service
@@ -26,6 +27,7 @@ async def start(
         db: AsyncSession = Depends(get_db),
 ) -> InterviewOut:
     """开一场新面试：创建会话并生成第一题。"""
+    throttle.hit(f"interview:start:{current_user.id}", limit=10, window_sec=60.0)
     interview = await interview_service.start_interview(db, current_user.id, payload)
     return interview_service.serialize_interview(interview)
 
@@ -36,6 +38,7 @@ async def stream_start(
         current_user: User = Depends(get_current_user),
         db: AsyncSession = Depends(get_db),
 ):
+    throttle.hit(f"interview:start:{current_user.id}", limit=10, window_sec=60.0)
     interview = await interview_service.create_interview_shell(db, current_user.id, payload)
     if not interview_service.claim_interview_stream(interview.id):
         raise InterviewBusyError()
@@ -87,6 +90,7 @@ async def answer_interview(
         db: AsyncSession = Depends(get_db),
 ):
     """提交回答并获得面试官的追问（需要登录）。"""
+    throttle.hit(f"interview:answer:{current_user.id}", limit=30, window_sec=60.0)
     interview = await interview_service.get_interview(db, interview_id, current_user.id)
     interview_service.assert_ongoing(interview)
     if not interview_service.claim_interview_stream(interview.id):

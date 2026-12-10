@@ -68,3 +68,34 @@ async def ensure_interview_schema(db_engine: AsyncEngine) -> None:
             for col, ddl in msg_additions:
                 if col not in msg_cols:
                     await conn.execute(text(f"ALTER TABLE messages ADD COLUMN {col} {ddl}"))
+
+        user_rows = (
+            await conn.execute(
+                text(
+                    "SELECT COLUMN_NAME "
+                    "FROM information_schema.COLUMNS "
+                    "WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'users'"
+                )
+            )
+        ).scalars().all()
+        user_cols = {str(c).lower() for c in user_rows}
+        if user_cols:
+            user_additions = [
+                ("nickname", "VARCHAR(40) NOT NULL DEFAULT ''"),
+                ("email", "VARCHAR(120) NULL"),
+                ("email_verified", "TINYINT(1) NOT NULL DEFAULT 1"),
+                ("token_epoch", "INT NOT NULL DEFAULT 0"),
+            ]
+            for col, ddl in user_additions:
+                if col not in user_cols:
+                    await conn.execute(text(f"ALTER TABLE users ADD COLUMN {col} {ddl}"))
+            email_idx = (
+                await conn.execute(
+                    text(
+                        "SELECT INDEX_NAME FROM information_schema.STATISTICS "
+                        "WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'users' AND COLUMN_NAME = 'email' AND NON_UNIQUE = 0"
+                    )
+                )
+            ).first()
+            if not email_idx:
+                await conn.execute(text("CREATE UNIQUE INDEX uq_users_email ON users (email)"))

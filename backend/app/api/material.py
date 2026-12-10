@@ -2,6 +2,7 @@ import logging
 from fastapi import APIRouter, Depends, File, HTTPException, UploadFile
 
 from app.api.deps import get_current_user
+from app.core import throttle
 from app.models.user import User
 from app.services.material_extract import MAX_BYTES, extract_text
 
@@ -24,6 +25,7 @@ async def material_extract(
     file: UploadFile = File(...),
     current_user: User = Depends(get_current_user),
 ) -> dict:
+    throttle.hit(f"material:extract:{current_user.id}", limit=15, window_sec=60.0)
     data = await _read_upload_capped(file)
     try:
         text = await extract_text(file.filename or "", file.content_type or "", data)

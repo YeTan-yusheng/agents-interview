@@ -5,7 +5,7 @@ import uuid
 from fastapi import FastAPI, Depends, Request
 from fastapi.responses import JSONResponse
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy import text
+from sqlalchemy import func, select, text
 from contextlib import asynccontextmanager
 from langgraph.checkpoint.sqlite.aio import AsyncSqliteSaver
 
@@ -15,16 +15,22 @@ from app.core.db import get_db, engine, ensure_interview_schema
 from app.core.log import setup_logging
 from app.core.middleware import BodySizeLimitMiddleware
 from app.api import users, interview, scenes, material, speech
+from app.api.deps import require_admin
 from app.services.speech import close_speech_client
 from app.exceptions import (
+    AuthError,
     DuplicateUsernameError,
+    EmailUnverifiedError,
     InvalidCredentialsError,
+    QuotaExceededError,
     llmError,
     InterviewNotFoundError,
     InterviewCloseError,
     InterviewBusyError,
 )
 from app.models.base import Base
+from app.models.interview import Interview, Message, STATUS_COMPLETED
+from app.models.user import User
 
 setup_logging(settings.log_level)
 logger = logging.getLogger(__name__)
@@ -86,7 +92,26 @@ async def health_check() -> dict[str, str]:
 @app.get("/about", tags=["运维"],
          summary="应用信息")
 async def about() -> dict[str, str]:
-    return {"app": settings.app_name, "debug": str(settings.debug)}
+    return {"app": settings.app_name}
+
+
+@app.get("/api/admin/stats", tags=["运维"], summary="管理员统计概览")
+async def admin_stats(
+    _admin: User = Depends(require_admin),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, int]:
+    total_users = await db.scalar(select(func.count()).select_from(User))
+    total_interviews = await db.scalar(select(func.count()).select_from(Interview))
+    completed_interviews = await db.scalar(
+        select(func.count()).select_from(Interview).where(Interview.status == STATUS_COMPLETED)
+    )
+    total_messages = await db.scalar(select(func.count()).select_from(Message))
+    return {
+        "users": int(total_users or 0),
+        "interviews": int(total_interviews or 0),
+        "completed_interviews": int(completed_interviews or 0),
+        "messages": int(total_messages or 0),
+    }
 
 
 @app.get("/db-check", tags=["运维"],
@@ -124,3 +149,18 @@ async def interview_close_error_handler(request: Request, exc: InterviewCloseErr
 @app.exception_handler(InterviewBusyError)
 async def interview_busy_error_handler(request: Request, exc: InterviewBusyError) -> JSONResponse:
     return JSONResponse(status_code=429, content={"detail": str(exc)})
+
+
+@app.exception_handler(AuthError)
+async def auth_error_handler(request: Request, exc: AuthError) -> JSONResponse:
+    return JSONResponse(status_code=exc.status_code, content={"detail": str(exc)})
+
+
+@app.exception_handler(EmailUnverifiedError)
+async def email_unverified_handler(request: Request, exc: EmailUnverifiedError) -> JSONResponse:
+    return JSONResponse(status_code=403, content={"detail": str(exc)})
+
+
+@app.exception_handler(QuotaExceededError)
+async def quota_exceeded_handler(request: Request, exc: QuotaExceededError) -> JSONResponse:
+    return JSONResponse(status_code=403, content={"detail": str(exc)})

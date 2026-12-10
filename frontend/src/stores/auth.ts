@@ -8,10 +8,14 @@ export const useAuthStore = defineStore('auth', () => {
     const token = ref<string | null>(localStorage.getItem(TOKEN_KEY));
     const user = ref<User | null>(null);
 
+    function setToken(newToken: string) {
+        token.value = newToken;
+        localStorage.setItem(TOKEN_KEY, newToken);
+    }
+
     async function login(username: string, password: string) {
         const t: TokenResponse = await loginApi({ username, password });
-        token.value = t.access_token;
-        localStorage.setItem(TOKEN_KEY, t.access_token);
+        setToken(t.access_token);
     }
 
     async function loadMe(){
@@ -26,5 +30,5 @@ export const useAuthStore = defineStore('auth', () => {
         localStorage.removeItem(TOKEN_KEY);
     }
 
-    return { token, user, login, loadMe, logout };
+    return { token, user, setToken, login, loadMe, logout };
 })
