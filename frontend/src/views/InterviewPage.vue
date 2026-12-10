@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from "vue";
+import { useRoute, useRouter } from "vue-router";
 import { ApiError } from "../api/client";
 import {
   extractMaterial,
@@ -13,6 +14,8 @@ import { DIFFICULTY_OPTIONS, useScenesStore } from "../stores/scenes";
 import type { InterviewOut, InterviewSummaryOut, MessageOut } from "../types/interview";
 import type { Difficulty } from "../types/scene";
 
+const route = useRoute();
+const router = useRouter();
 const scenesStore = useScenesStore();
 
 const selectedScene = ref("job");
@@ -78,6 +81,7 @@ function updateHistoryItem(updated: InterviewOut) {
     status: updated.status,
     created_at: updated.created_at,
     evaluation: updated.evaluation,
+    has_report: updated.has_report,
   };
   const idx = history.value.findIndex((it) => it.id === updated.id);
   if (idx >= 0) {
@@ -90,6 +94,10 @@ function updateHistoryItem(updated: InterviewOut) {
 onMounted(async () => {
   await scenesStore.ensureLoaded();
   selectScene(selectedScene.value);
+  const resumeId = Number(route.query.resume);
+  if (resumeId > 0) {
+    await selectInterview(resumeId);
+  }
   try {
     history.value = await listInterviews();
   } catch {
@@ -184,8 +192,10 @@ async function onNewInterview() {
     status: "ongoing",
     created_at: new Date().toISOString(),
     evaluation: null,
+    has_report: false,
     messages: [],
     question_scores: [],
+    report: null,
   };
 
   abortActiveStream();
@@ -561,7 +571,16 @@ async function onSend() {
         </div>
 
         <div v-if="interview.evaluation" class="eval">
-          <h4>面试总评</h4>
+          <div class="eval-head">
+            <h4>面试总评</h4>
+            <button
+              v-if="interview.status === 'completed' && interview.report"
+              class="btn btn-primary report-btn"
+              @click="router.push(`/report/${interview.id}`)"
+            >
+              查看完整复盘报告
+            </button>
+          </div>
           <p>{{ interview.evaluation }}</p>
         </div>
 
@@ -772,6 +791,9 @@ async function onSend() {
   padding: 14px 16px;
 }
 .eval h4 { margin-bottom: 6px; font-size: 14px; color: var(--primary); }
+.eval-head { display: flex; justify-content: space-between; align-items: center; gap: 10px; margin-bottom: 6px; }
+.eval-head h4 { margin-bottom: 0; }
+.report-btn { padding: 5px 12px; font-size: 12px; }
 .eval p { margin: 0; line-height: 1.7; }
 
 .round-stepper {

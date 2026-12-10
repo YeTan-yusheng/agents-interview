@@ -10,6 +10,7 @@ const auth = useAuthStore();
 const navs = [
   { path: "/user", label: "主页" },
   { path: "/interview", label: "模拟面试" },
+  { path: "/history", label: "历史记录" },
   { path: "/about", label: "关于" },
 ];
 
@@ -20,6 +21,7 @@ const initial = computed(() => {
 
 function isActive(path: string): boolean {
   if (path === "/user") return route.path === "/user" || route.path === "/";
+  if (path === "/history") return route.path.startsWith("/history") || route.path.startsWith("/report");
   return route.path.startsWith(path);
 }
 

@@ -7,7 +7,9 @@ from sqlalchemy.orm import selectinload
 from langchain_core.messages import HumanMessage, SystemMessage
 from collections.abc import AsyncIterator
 
-from app.agents.interview_graph import build_interviewer_system_prompt, get_turn_graph
+from fastapi import HTTPException
+
+from app.agents.interview_graph import build_interviewer_system_prompt, delete_thread_checkpoints, get_turn_graph
 from app.core.progress import STAGE_PREFIX, stage_label
 from app.core.prompt_guard import clip
 from app.core.scenes import session_rounds
@@ -16,7 +18,7 @@ from app.models.interview import Interview, Message, QuestionScore, STATUS_COMPL
 from app.core.llm import get_model
 from app.core.config import settings
 from app.exceptions import llmError
-from app.schemas.interview import InterviewCreate, InterviewOut
+from app.schemas.interview import InterviewCreate, InterviewOut, ReviewReportOut
 
 logger = logging.getLogger(__name__)
 
@@ -52,10 +54,20 @@ def reset_stream_claims() -> None:
 
 
 def serialize_interview(interview: Interview) -> InterviewOut:
-    """序列化面试详情；进行中的会话不泄露逐题评分明细，完赛后统一返回。"""
+    """序列化面试详情；进行中的会话不泄露逐题评分明细与复盘报告，完赛后统一返回。"""
     out = InterviewOut.model_validate(interview)
     if interview.status != STATUS_COMPLETED:
         out.question_scores = []
+        out.report = None
+        return out
+    if interview.report_json:
+        try:
+            raw = json.loads(interview.report_json)
+            if isinstance(raw, dict):
+                raw["question_scores"] = [q.model_dump() for q in out.question_scores]
+                out.report = ReviewReportOut.model_validate(raw)
+        except Exception:
+            out.report = None
     return out
 
 
@@ -242,6 +254,12 @@ async def stream_start_interview(
                     yield {"type": "token", "content": delta}
     except Exception as exc:
         logger.exception("会前准备流式执行失败 id=%s", interview.id)
+        if not interview.messages:
+            try:
+                await db.delete(interview)
+                await db.commit()
+            except Exception:
+                await db.rollback()
         if isinstance(exc, llmError):
             yield {"type": "error", "message": str(exc)}
         else:
@@ -404,6 +422,8 @@ async def stream_answer(db: AsyncSession, interview: Interview, content: str) ->
     if state.get("finished"):
         interview.status = STATUS_COMPLETED
         interview.evaluation = state.get("evaluation")
+        if state.get("report"):
+            interview.report_json = json.dumps(state["report"], ensure_ascii=False)
 
     await db.commit()
     await db.refresh(interview, attribute_names=["messages", "question_scores"])
@@ -422,7 +442,7 @@ async def finish_interview(db: AsyncSession, interview_id: int, user_id: int) ->
         cfg = {"configurable": {"thread_id": str(interview.id)}}
         await _ensure_seeded(graph, cfg, interview)
 
-        state = await graph.ainvoke({"answer": "", "mode": "finish"}, config=cfg)
+        state = await graph.ainvoke({"answer": "", "mode": "finish", "early_exit": True}, config=cfg)
 
         sync_projection(
             db,
@@ -433,11 +453,35 @@ async def finish_interview(db: AsyncSession, interview_id: int, user_id: int) ->
         )
         interview.status = STATUS_COMPLETED
         interview.evaluation = state.get("evaluation")
+        if state.get("report"):
+            interview.report_json = json.dumps(state["report"], ensure_ascii=False)
 
         await db.commit()
         await db.refresh(interview, attribute_names=["messages", "question_scores"])
         logger.info("面试完成 id=%s user_id=%s", interview_id, user_id)
         return interview
+    finally:
+        release_interview_stream(interview.id)
+
+
+async def get_interview_report(db: AsyncSession, interview_id: int, user_id: int) -> ReviewReportOut:
+    interview = await get_interview(db, interview_id, user_id)
+    out = serialize_interview(interview)
+    if interview.status != STATUS_COMPLETED or out.report is None:
+        raise HTTPException(status_code=404, detail="复盘报告尚未生成")
+    return out.report
+
+
+async def delete_interview(db: AsyncSession, interview_id: int, user_id: int) -> int:
+    interview = await get_interview(db, interview_id, user_id)
+    if not claim_interview_stream(interview.id):
+        raise InterviewBusyError("该面试正在处理中，请稍后再删除")
+    try:
+        await delete_thread_checkpoints(str(interview.id))
+        await db.delete(interview)
+        await db.commit()
+        logger.info("面试已删除 id=%s user_id=%s", interview_id, user_id)
+        return interview_id
     finally:
         release_interview_stream(interview.id)
 

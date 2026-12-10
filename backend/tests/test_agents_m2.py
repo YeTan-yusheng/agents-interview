@@ -160,6 +160,7 @@ async def test_multiturn_followup_next_round_and_question_scores_hidden_until_fi
     assert r3.status_code == 200
     detail3 = (await client.get(f"/api/interview/{iid}", headers=headers)).json()
     assert detail3["status"] == "completed"
-    assert detail3["evaluation"] == "总评：沟通清晰，技术扎实。"
+    assert "综合得分" in detail3["evaluation"]
+    assert detail3["report"] is not None
     assert len(detail3["question_scores"]) == 3
     assert [qs["round"] for qs in detail3["question_scores"]] == ["hr", "hr", "tech"]

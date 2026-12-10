@@ -57,6 +57,7 @@ onMounted(async () => {
 
     <div class="actions">
       <button class="btn btn-primary" @click="router.push('/interview')">开始面试</button>
+      <button class="btn btn-ghost" @click="router.push('/history')">历史记录</button>
       <button class="btn btn-ghost" @click="router.push('/about')">关于本项目</button>
     </div>
   </div>

@@ -25,6 +25,31 @@ export interface QuestionScoreOut {
   dimensions: ScoreDimensionOut[];
 }
 
+export interface RoundScoreOut {
+  round: string;
+  dimensions: ScoreDimensionOut[];
+  summary: string;
+}
+
+export interface ReviewReportOut {
+  total_score: number;
+  radar: Record<string, number>;
+  round_summaries: RoundScoreOut[];
+  improvement_plan: string[];
+  markdown: string;
+  company: string;
+  position: string;
+  scene: string;
+  difficulty: Difficulty;
+  rounds_done: string[];
+  is_early_exit: boolean;
+  generated_at: string;
+  answer_count: number;
+  highlights: string[];
+  weaknesses: string[];
+  question_scores: QuestionScoreOut[];
+}
+
 export interface InterviewSummaryOut {
   id: number;
   topic: string;
@@ -37,11 +62,13 @@ export interface InterviewSummaryOut {
   status: string;
   created_at: string;
   evaluation: string | null;
+  has_report: boolean;
 }
 
 export interface InterviewOut extends InterviewSummaryOut {
   messages: MessageOut[];
   question_scores: QuestionScoreOut[];
+  report: ReviewReportOut | null;
 }
 
 export interface InterviewCreate {

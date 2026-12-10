@@ -43,6 +43,7 @@ async def ensure_interview_schema(db_engine: AsyncEngine) -> None:
             ("difficulty", "VARCHAR(16) NOT NULL DEFAULT 'standard'"),
             ("selected_rounds", "VARCHAR(200) NOT NULL DEFAULT ''"),
             ("current_round", "VARCHAR(32) NOT NULL DEFAULT 'hr'"),
+            ("report_json", "TEXT NULL"),
         ]
         for col, ddl in additions:
             if col not in cols:

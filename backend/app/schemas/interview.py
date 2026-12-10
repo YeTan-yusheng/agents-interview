@@ -60,6 +60,31 @@ class QuestionScoreOut(BaseModel):
     model_config = {"from_attributes": True}
 
 
+class RoundScoreOut(BaseModel):
+    round: str
+    dimensions: list[ScoreDimensionOut] = []
+    summary: str = ""
+
+
+class ReviewReportOut(BaseModel):
+    total_score: float = 0.0
+    radar: dict[str, float] = {}
+    round_summaries: list[RoundScoreOut] = []
+    improvement_plan: list[str] = []
+    markdown: str = ""
+    company: str = ""
+    position: str = ""
+    scene: str = "job"
+    difficulty: str = "standard"
+    rounds_done: list[str] = []
+    is_early_exit: bool = False
+    generated_at: str = ""
+    answer_count: int = 0
+    highlights: list[str] = []
+    weaknesses: list[str] = []
+    question_scores: list[QuestionScoreOut] = []
+
+
 class InterviewSummaryOut(BaseModel):
     id: int
     topic: str
@@ -72,6 +97,7 @@ class InterviewSummaryOut(BaseModel):
     status: str
     created_at: datetime
     evaluation: str | None = None
+    has_report: bool = False
 
     model_config = {"from_attributes": True}
 
@@ -79,6 +105,7 @@ class InterviewSummaryOut(BaseModel):
 class InterviewOut(InterviewSummaryOut):
     messages: list[MessageOut] = []
     question_scores: list[QuestionScoreOut] = []
+    report: ReviewReportOut | None = None
 
 
 class AnswerCreate(BaseModel):

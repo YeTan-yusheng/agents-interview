@@ -7,7 +7,13 @@ from app.api.deps import get_current_user, get_db
 from app.exceptions import InterviewBusyError
 from app.models.user import User
 from app.services import interview_service
-from app.schemas.interview import InterviewOut, InterviewSummaryOut, InterviewCreate, AnswerCreate
+from app.schemas.interview import (
+    InterviewOut,
+    InterviewSummaryOut,
+    InterviewCreate,
+    AnswerCreate,
+    ReviewReportOut,
+)
 
 router = APIRouter(prefix="/interview", tags=["面试"])
 
@@ -105,4 +111,24 @@ async def finish_interview(
     """结束面试（需要登录）。"""
     interview = await interview_service.finish_interview(db, interview_id, current_user.id)
     return interview_service.serialize_interview(interview)
+
+
+@router.get("/{interview_id}/report", response_model=ReviewReportOut,
+            summary="获取复盘报告全量数据（需要登录）。")
+async def read_interview_report(
+        interview_id: int,
+        current_user: User = Depends(get_current_user),
+        db: AsyncSession = Depends(get_db),
+) -> ReviewReportOut:
+    return await interview_service.get_interview_report(db, interview_id, current_user.id)
+
+
+@router.delete("/{interview_id}", summary="删除面试及其全部对话与 checkpoint 数据（需要登录）。")
+async def remove_interview(
+        interview_id: int,
+        current_user: User = Depends(get_current_user),
+        db: AsyncSession = Depends(get_db),
+) -> dict[str, int]:
+    deleted_id = await interview_service.delete_interview(db, interview_id, current_user.id)
+    return {"deleted": deleted_id}
 

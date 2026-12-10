@@ -4,6 +4,7 @@ import type {
   InterviewSummaryOut,
   AnswerCreate,
   InterviewStreamEvent,
+  ReviewReportOut,
 } from "../types/interview.ts";
 import { ApiError, request, authHeaders, handleUnauthorized, BASE_URL } from "./client.ts";
 
@@ -25,6 +26,16 @@ export function listInterviews(limit = 20, offset = 0): Promise<InterviewSummary
 export function finishInterview(id: number): Promise<InterviewOut> {
   return request<InterviewOut>(`/interview/${id}/finish`, {
     method: "POST",
+  });
+}
+
+export function fetchInterviewReport(id: number): Promise<ReviewReportOut> {
+  return request<ReviewReportOut>(`/interview/${id}/report`);
+}
+
+export function deleteInterview(id: number): Promise<{ deleted: number }> {
+  return request<{ deleted: number }>(`/interview/${id}`, {
+    method: "DELETE",
   });
 }
 

@@ -43,7 +43,7 @@ def clear_search_cache() -> None:
 
 
 async def cached_search(query: str, limit: int = 5) -> List[Dict]:
-    key = f"{settings.SEARCH_PROVIDER if hasattr(settings, 'SEARCH_PROVIDER') else settings.search_provider}:{limit}:{query}"
+    key = f"{settings.search_provider}:{limit}:{query}"
     cached = _cache_get(key)
     if cached is not None:
         return cached

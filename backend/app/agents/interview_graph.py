@@ -11,6 +11,7 @@ from app.agents.interviewer import InterviewerAgent
 from app.agents.jd_profiler import JDProfilerAgent
 from app.agents.question_bank_generator import QuestionBankGeneratorAgent
 from app.agents.resume_digger import ResumeDiggerAgent
+from app.agents.review_coach import ReviewCoachAgent
 from app.core.llm import get_model
 from app.core.progress import named_run
 from app.core.prompt_guard import wrap
@@ -26,21 +27,7 @@ resume_digger = ResumeDiggerAgent()
 jd_profiler = JDProfilerAgent()
 intel_researcher = IntelResearcherAgent()
 qbank_generator = QuestionBankGeneratorAgent()
-
-# 保留供外部引用兼容
-SYSTEM_PROMPT = (
-    "你是一位资深的技术面试官，正在进行一场多轮技术面试。"
-    "根据对话历史和候选人的最新回答继续面试："
-    "回答含糊或浅显就追问细节，回答扎实就换角度深入或提出新问题。"
-    "只输出面试官的下一句话，不要解释，不要复述候选人的回答。"
-)
-
-SCORER_PROMPT = (
-    "你是一位严格但客观的面试评估官。"
-    "根据整场面试对话，给候选人一段 150 字以内的总评："
-    "指出表现最好的地方、最薄弱的地方，以及一条最优先的改进建议。"
-    "只输出总评正文，不要客套开头。"
-)
+review_coach = ReviewCoachAgent()
 
 
 def build_interviewer_system_prompt(
@@ -96,7 +83,9 @@ class InterviewTurnState(TypedDict, total=False):
     scores: list[dict]
     follow_up: str
     finished: bool
+    early_exit: bool
     evaluation: str
+    report: dict | None
 
 
 async def run_prep(state: InterviewTurnState) -> dict:
@@ -382,15 +371,32 @@ async def generate_evaluation(
 
 
 async def score(state: InterviewTurnState) -> dict:
-    """适配器：从 state 取材料、拼完整对话，能力交给 generate_evaluation。"""
-    messages = [*state["history"]]
-    return {
-        "evaluation": await generate_evaluation(
-            messages,
+    """复盘收尾节点：委托 ReviewCoachAgent 汇总雷达图、分轮小结与 30 天计划。"""
+    history = [*(state.get("history") or [])]
+    scores = [*(state.get("scores") or [])]
+    try:
+        report = await review_coach.generate(
+            scene_key=state.get("scene") or "job",
+            company=state.get("company") or "",
+            position=state.get("position") or "",
+            topic=state.get("topic") or "",
+            difficulty=state.get("difficulty") or "standard",
+            history=history,
+            scores=scores,
+            is_early_exit=bool(state.get("early_exit")),
+        )
+        return {
+            "report": report,
+            "evaluation": report.get("summary_text") or "",
+        }
+    except Exception as exc:
+        logger.warning("复盘教练生成失败，降级使用简版总评：%s", exc)
+        fallback = await generate_evaluation(
+            history,
             scene_key=state.get("scene") or "job",
             round_key=state.get("current_round") or "hr",
         )
-    }
+        return {"report": None, "evaluation": fallback}
 
 
 def ingest(state: InterviewTurnState) -> dict:
@@ -448,12 +454,20 @@ def build_turn_graph():
 
 
 _turn_graph = None
+_saver = None
 
 
 async def init_turn_graph(saver) -> None:
     """lifespan 启动时调用：把 saver 的生命周期交给应用。"""
-    global _turn_graph
+    global _turn_graph, _saver
+    _saver = saver
     _turn_graph = build_turn_graph().compile(checkpointer=saver)
+
+
+async def delete_thread_checkpoints(thread_id: str) -> None:
+    """删除指定 thread_id 在 checkpointer 中的全部持久化状态。"""
+    if _saver is not None and hasattr(_saver, "adelete_thread"):
+        await _saver.adelete_thread(str(thread_id))
 
 
 def get_turn_graph():

@@ -9,7 +9,9 @@ const router = createRouter({
     { path: "/register", component: () => import("../views/RegisterPage.vue") },
     { path: "/user", component: () => import("../views/UserPage.vue"), meta: { requiresAuth: true } },
     { path: "/about", component: () => import("../views/AboutPage.vue") },
-    { path: "/interview",name: "interview",component: () => import("../views/InterviewPage.vue"),meta: { requiresAuth: true }},
+    { path: "/interview", name: "interview", component: () => import("../views/InterviewPage.vue"), meta: { requiresAuth: true } },
+    { path: "/history", name: "history", component: () => import("../views/HistoryPage.vue"), meta: { requiresAuth: true } },
+    { path: "/report/:id", name: "report", component: () => import("../views/ReportPage.vue"), meta: { requiresAuth: true } },
   ],
 });
 

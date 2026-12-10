@@ -124,7 +124,8 @@ async def test_stream_answer_and_auto_finish(client, monkeypatch):
     end2 = [e for e in ev2 if e["type"] == "end"]
     assert len(end2) == 1
     assert end2[0]["interview"]["status"] == "completed"
-    assert end2[0]["interview"]["evaluation"] == "总评：基础扎实"
+    assert "共答 2 题" in end2[0]["interview"]["evaluation"]
+    assert end2[0]["interview"]["report"] is not None
 
     # 已结束后再次作答返回 409
     r3 = await client.post(
@@ -146,12 +147,12 @@ async def test_manual_finish_updates_checkpoint_and_blocks_followup(client, monk
     assert fin.status_code == 200
     body = fin.json()
     assert body["status"] == "completed"
-    assert body["evaluation"] == "总评：回答简洁"
+    assert "尚无有效作答" in body["evaluation"]
 
     # 验证 checkpoint 事实源也同步标记完成
     snap = await interview_graph.get_turn_graph().aget_state({"configurable": {"thread_id": str(iid)}})
     assert snap.values["finished"] is True
-    assert snap.values["evaluation"] == "总评：回答简洁"
+    assert "尚无有效作答" in snap.values["evaluation"]
 
     # 重复结束或继续作答一律 409
     assert (await client.post(f"/api/interview/{iid}/finish", headers=headers)).status_code == 409

@@ -25,18 +25,25 @@ class Interview(Base):
     status: Mapped[str] = mapped_column(String(16), default=STATUS_ONGOING)
     created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
     evaluation: Mapped[str | None] = mapped_column(Text)
+    report_json: Mapped[str | None] = mapped_column(Text, nullable=True)
 
     messages: Mapped[list["Message"]] = relationship(
-        back_populates="interview", order_by="Message.id"
+        back_populates="interview", order_by="Message.id", cascade="all, delete-orphan"
     )
     question_scores: Mapped[list["QuestionScore"]] = relationship(
-        back_populates="interview", order_by="QuestionScore.question_index"
+        back_populates="interview",
+        order_by="QuestionScore.question_index",
+        cascade="all, delete-orphan",
     )
 
     @property
     def rounds(self) -> list[str]:
         picked = [r for r in (self.selected_rounds or "").split(",") if r]
         return session_rounds(self.scene, picked)
+
+    @property
+    def has_report(self) -> bool:
+        return bool(self.report_json)
 
 
 class Message(Base):
