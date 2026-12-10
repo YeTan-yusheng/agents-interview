@@ -470,6 +470,11 @@ async def delete_thread_checkpoints(thread_id: str) -> None:
         await _saver.adelete_thread(str(thread_id))
 
 
+def get_checkpointer():
+    """返回当前已编译图绑定的 checkpointer 实例。"""
+    return _saver
+
+
 def get_turn_graph():
     if _turn_graph is None:
         raise ValueError("turn_graph 未初始化，请先调用 init_turn_graph")

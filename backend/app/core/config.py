@@ -60,6 +60,11 @@ class Settings(BaseSettings):
     mail_from: str = ""
     mail_ssl_tls: bool = True
 
+    # Checkpoint 生命周期清理策略（interval=0 表示关闭后台自动清理）
+    checkpoint_keep_last: int = 20
+    checkpoint_ttl_days: int = 14
+    checkpoint_prune_interval_min: int = 60
+
     @property
     def admin_usernames_set(self) -> set[str]:
         return {item.strip().lower() for item in self.admin_usernames.split(",") if item.strip()}
