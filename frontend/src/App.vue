@@ -15,9 +15,11 @@ const navs = [
 ];
 
 const initial = computed(() => {
-  const name = auth.user?.username || "";
+  const name = auth.user?.nickname || auth.user?.username || "";
   return name ? name.slice(0, 1).toUpperCase() : "?";
 });
+
+const displayName = computed(() => auth.user?.nickname || auth.user?.username || "");
 
 function isActive(path: string): boolean {
   if (path === "/user") return route.path === "/user" || route.path === "/";
@@ -45,28 +47,35 @@ watch(
     <header class="topbar">
       <div class="topbar-in">
         <RouterLink to="/user" class="brand">
-          <span class="brand-mark">面</span>
+          <span class="brand-mark" aria-hidden="true">
+            <svg viewBox="0 0 24 24" class="brand-svg" fill="none">
+              <path d="M4 5h16v11H10l-4 4v-4H4z" fill="currentColor" opacity="0.95" />
+              <circle cx="9" cy="10.5" r="1.1" fill="#ff6b4a" />
+              <circle cx="12.5" cy="10.5" r="1.1" fill="#ff6b4a" />
+              <circle cx="16" cy="10.5" r="1.1" fill="#ff6b4a" />
+            </svg>
+          </span>
           <span class="brand-text">
             <span class="brand-name">AI 模拟面试</span>
-            <span class="brand-sub">LangGraph 多角色智能面试</span>
+            <span class="brand-sub">Multi-Agent 拟真面试场</span>
           </span>
         </RouterLink>
 
-        <!-- 胶囊导航：当前页高亮渐变胶囊 -->
+        <!-- 胶囊导航：当前页高亮暖橙渐变胶囊 -->
         <nav class="capsule">
-          <RouterLink v-for="n in navs" :key="n.path" :to="n.path"
-                      class="cap" :class="{ active: isActive(n.path) }">
-            {{ n.label }}
+          <RouterLink v-for="t in navs" :key="t.path" :to="t.path"
+                      class="cap" :class="{ active: isActive(t.path) }">
+            {{ t.label }}
           </RouterLink>
         </nav>
 
         <!-- 账号区：未登录给入口，已登录给昵称 + 退出 -->
         <div class="account">
           <template v-if="auth.token">
-            <span class="who" :title="auth.user?.username || ''">
+            <RouterLink to="/user" class="who" :title="auth.user?.username || ''">
               <span class="mini-avatar">{{ initial }}</span>
-              <span class="who-name">{{ auth.user?.username }}</span>
-            </span>
+              <span class="who-name">{{ displayName }}</span>
+            </RouterLink>
             <button class="acct-btn" @click="doLogout">退出</button>
           </template>
           <RouterLink v-else to="/login" class="acct-btn login">登录 / 注册</RouterLink>
@@ -82,8 +91,8 @@ watch(
     <!-- 页脚 -->
     <footer class="foot">
       <div class="foot-in">
-        <span>AI 模拟面试 · LangGraph 状态机 × SSE 流式 × 容器化部署</span>
-        <span class="foot-dim">从零手写的全栈实战项目</span>
+        <span>AI 模拟面试 · 多 Agent × LangGraph × 多场景拟真对局</span>
+        <span class="foot-dim">会前情报 · 实时评分 · 赛后复盘</span>
       </div>
     </footer>
   </div>
@@ -101,17 +110,17 @@ watch(
   position: sticky;
   top: 0;
   z-index: 40;
-  border-bottom: 1px solid var(--border);
+  border-bottom: 1px solid rgba(239, 229, 212, 0.85);
   background: var(--surface-glass);
   backdrop-filter: blur(12px);
 }
 .topbar-in {
-  max-width: 1080px;
+  max-width: 1152px;
   margin: 0 auto;
-  padding: 9px 20px;
+  padding: 10px 20px;
   display: flex;
   align-items: center;
-  gap: 18px;
+  gap: 16px;
   flex-wrap: wrap;
 }
 .brand {
@@ -119,26 +128,28 @@ watch(
   align-items: center;
   gap: 10px;
   min-width: 0;
-  color: var(--text);
+  color: var(--ink);
 }
 .brand:hover { text-decoration: none; }
 .brand-mark {
-  width: 42px;
-  height: 42px;
+  width: 38px;
+  height: 38px;
   flex-shrink: 0;
-  border-radius: 13px;
-  background: linear-gradient(135deg, var(--primary), #7aa2ff);
+  border-radius: 12px;
+  background-image: linear-gradient(135deg, #ff6b4a, #ffa94d);
   color: #fff;
-  font-size: 20px;
-  font-weight: 700;
   display: flex;
   align-items: center;
   justify-content: center;
-  box-shadow: 0 4px 14px rgba(47, 107, 255, 0.3);
+  box-shadow: 0 4px 14px rgba(255, 107, 74, 0.35);
 }
-.brand-text { display: flex; flex-direction: column; line-height: 1.25; }
-.brand-name { font-weight: 700; font-size: 15px; }
-.brand-sub { font-size: 11px; color: var(--text-2); }
+.brand-svg {
+  width: 20px;
+  height: 20px;
+}
+.brand-text { display: flex; flex-direction: column; line-height: 1.2; }
+.brand-name { font-weight: 800; font-size: 15px; letter-spacing: 0.02em; }
+.brand-sub { font-size: 11px; color: var(--text-3); }
 
 /* 胶囊导航 */
 .capsule {
@@ -146,25 +157,25 @@ watch(
   gap: 4px;
   padding: 4px;
   margin-left: auto;
-  border: 1px solid var(--border);
+  border: 1px solid #f0e7d8;
   border-radius: 999px;
   background: var(--surface);
-  box-shadow: var(--shadow-sm);
+  box-shadow: 0 1px 4px rgba(80, 60, 30, 0.06);
 }
 .cap {
-  padding: 7px 18px;
+  padding: 6px 16px;
   border-radius: 999px;
-  font-size: 14px;
+  font-size: 13px;
   color: var(--text-2);
   white-space: nowrap;
   transition: color 0.15s, background 0.15s;
 }
-.cap:hover { color: var(--primary); text-decoration: none; }
+.cap:hover { color: var(--brand); text-decoration: none; }
 .cap.active {
-  background: linear-gradient(135deg, var(--primary), #5c8cff);
+  background-image: linear-gradient(90deg, #ff6b4a, #ffa94d);
   color: #fff;
   font-weight: 600;
-  box-shadow: 0 2px 8px rgba(47, 107, 255, 0.3);
+  box-shadow: 0 4px 12px -2px rgba(255, 107, 74, 0.45);
 }
 .cap.active:hover { color: #fff; }
 
@@ -175,19 +186,20 @@ watch(
   align-items: center;
   gap: 6px;
   padding: 5px 12px 5px 6px;
-  border: 1px solid var(--border);
+  border: 1px solid #f0e7d8;
   border-radius: 999px;
   background: var(--surface);
-  font-size: 13px;
+  font-size: 12px;
   color: var(--text-2);
 }
+.who:hover { border-color: var(--brand); text-decoration: none; }
 .mini-avatar {
-  width: 22px;
-  height: 22px;
+  width: 20px;
+  height: 20px;
   border-radius: 50%;
-  background: linear-gradient(135deg, var(--primary), #7aa2ff);
+  background-image: linear-gradient(135deg, #ff6b4a, #ffa94d);
   color: #fff;
-  font-size: 11px;
+  font-size: 10px;
   font-weight: 700;
   display: flex;
   align-items: center;
@@ -201,43 +213,49 @@ watch(
 }
 .acct-btn {
   padding: 6px 14px;
-  border: 1px solid var(--border);
+  border: 1px solid #f0e7d8;
   border-radius: 999px;
   background: var(--surface);
-  font-size: 13px;
+  font-size: 12px;
   color: var(--text-2);
   cursor: pointer;
   transition: border-color 0.15s, color 0.15s;
   text-decoration: none;
 }
-.acct-btn:hover { border-color: var(--primary); color: var(--primary); text-decoration: none; }
+.acct-btn:hover { border-color: var(--brand); color: var(--brand); text-decoration: none; }
 .acct-btn.login {
-  background: linear-gradient(135deg, var(--primary), #5c8cff);
+  background-image: linear-gradient(90deg, #ff6b4a, #ffa94d);
   color: #fff;
   border: none;
   font-weight: 600;
+  box-shadow: 0 4px 12px -2px rgba(255, 107, 74, 0.42);
 }
 
 /* --- 主体与页脚 --- */
 .main { flex: 1; }
-.foot { background: #161b27; color: #8b93a7; }
+.foot {
+  margin-top: 40px;
+  background: var(--ink);
+  color: #a89c8a;
+}
 .foot-in {
-  max-width: 1080px;
+  max-width: 1152px;
   margin: 0 auto;
-  padding: 16px 20px;
+  padding: 18px 20px;
   display: flex;
   flex-wrap: wrap;
   gap: 8px;
   justify-content: space-between;
   font-size: 12px;
 }
-.foot-dim { color: #5b6478; }
+.foot-dim { color: #7a7063; }
 
 /* --- 窄屏 --- */
 @media (max-width: 640px) {
   .topbar-in { padding: 8px 12px; gap: 10px; }
   .brand-sub { display: none; }
   .capsule { order: 3; width: 100%; justify-content: center; margin-left: 0; }
+  .cap { flex: 1; text-align: center; padding: 7px 8px; font-size: 12px; }
   .who-name { display: none; }
 }
 </style>

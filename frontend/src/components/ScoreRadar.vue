@@ -76,7 +76,7 @@ const labels = computed(() =>
       :key="'g' + i"
       :points="g"
       fill="none"
-      stroke="var(--border)"
+      stroke="#efe5d4"
       stroke-width="0.9"
     />
     <line
@@ -86,18 +86,18 @@ const labels = computed(() =>
       :y1="CY"
       :x2="a.x"
       :y2="a.y"
-      stroke="var(--border)"
+      stroke="#efe5d4"
       stroke-width="0.9"
     />
     <polygon
       :points="poly"
-      fill="var(--primary)"
+      fill="#ff6b4a"
       fill-opacity="0.2"
-      stroke="var(--primary)"
+      stroke="#ff6b4a"
       stroke-width="2"
       stroke-linejoin="round"
     />
-    <circle v-for="(p, i) in verts" :key="'p' + i" :cx="p[0]" :cy="p[1]" r="3.2" fill="var(--primary)" />
+    <circle v-for="(p, i) in verts" :key="'p' + i" :cx="p[0]" :cy="p[1]" r="3.2" fill="#ff6b4a" />
     <text
       v-for="(l, i) in labels"
       :key="'l' + i"
@@ -106,7 +106,7 @@ const labels = computed(() =>
       :text-anchor="l.anchor"
       dominant-baseline="central"
       font-size="10"
-      fill="var(--text-2)"
+      fill="#8a7a62"
     >
       {{ l.text }}
     </text>
@@ -117,7 +117,7 @@ const labels = computed(() =>
 <style scoped>
 .radar-svg {
   width: 100%;
-  max-width: 280px;
+  max-width: 340px;
   display: block;
   margin: 0 auto;
 }
