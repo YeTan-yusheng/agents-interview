@@ -4,20 +4,21 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
-from datetime import datetime, timedelta
 from typing import Any
 
-from sqlalchemy import select
+from sqlalchemy import func, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.agents.interview_graph import get_checkpointer
 from app.core.config import settings
 from app.core.db import AsyncSessionLocal
 from app.models.interview import Interview, STATUS_COMPLETED
+from app.services.interview_service import active_interview_stream_ids
 
 logger = logging.getLogger(__name__)
 
 _prune_task: asyncio.Task | None = None
+_prune_lock = asyncio.Lock()
 _last_result: dict[str, Any] = {}
 
 
@@ -36,7 +37,7 @@ async def checkpoint_stats() -> dict[str, int]:
 
         await cur.execute("SELECT COUNT(*) FROM writes")
         wrow = await cur.fetchone()
-        writes = int(wrow[0] or 0) if wrow else 0
+        writes = int(wrow[0] or 0) if row else 0
 
         db_bytes = 0
         await cur.execute("PRAGMA database_list")
@@ -58,58 +59,61 @@ async def _find_cleanup_targets(
     thread_ids: list[str],
     ttl_days: int,
 ) -> set[str]:
-    """找出已从 MySQL 删除的孤儿 thread，以及完结且超出 TTL 的过期 thread。"""
+    """按 SQLite 现有 thread_id 分批查询 MySQL，一次判出孤儿与过期已完成会话。"""
     if not thread_ids:
         return set()
 
-    all_ids = {
-        str(i)
-        for i in (await db.scalars(select(Interview.id))).all()
-    }
-    stale: set[str] = {tid for tid in thread_ids if tid not in all_ids}
+    stale: set[str] = set()
+    numeric_ids: list[int] = []
+    for tid in thread_ids:
+        if tid.isdigit():
+            numeric_ids.append(int(tid))
+        else:
+            stale.add(tid)
 
-    if ttl_days > 0:
-        cutoff = datetime.now() - timedelta(days=ttl_days)
-        expired_ids = (
-            await db.scalars(
-                select(Interview.id).where(
-                    Interview.status == STATUS_COMPLETED,
-                    Interview.created_at < cutoff,
-                )
+    existing_ids: set[int] = set()
+    expired_expr = (
+        Interview.created_at < func.timestampadd(text("DAY"), -ttl_days, func.now())
+        if ttl_days > 0
+        else text("0")
+    )
+
+    for i in range(0, len(numeric_ids), 500):
+        chunk = numeric_ids[i : i + 500]
+        rows = (
+            await db.execute(
+                select(Interview.id, Interview.status, expired_expr).where(Interview.id.in_(chunk))
             )
         ).all()
-        for iid in expired_ids:
-            if str(iid) in thread_ids:
+        for iid, status, is_expired in rows:
+            existing_ids.add(int(iid))
+            if ttl_days > 0 and status == STATUS_COMPLETED and bool(is_expired):
                 stale.add(str(iid))
+
+    for iid in numeric_ids:
+        if iid not in existing_ids:
+            stale.add(str(iid))
     return stale
 
 
 async def _prune_thread_steps(saver, thread_id: str, keep_last: int) -> int:
-    """保留最近 keep_last 个 checkpoint，删除更早的 checkpoints 与 writes。"""
+    """保留最近 keep_last 个 checkpoint，直接用 SQLite 子查询删除更早的记录。"""
     if keep_last <= 0:
         return 0
     async with saver.lock, saver.conn.cursor() as cur:
         await cur.execute(
-            "SELECT checkpoint_id FROM checkpoints "
-            "WHERE thread_id = ? ORDER BY checkpoint_id DESC",
-            (thread_id,),
-        )
-        rows = await cur.fetchall()
-        if len(rows) <= keep_last:
-            return 0
-        obsolete = [r[0] for r in rows[keep_last:]]
-        placeholders = ",".join("?" for _ in obsolete)
-        params = [thread_id, *obsolete]
-        await cur.execute(
-            f"DELETE FROM writes WHERE thread_id = ? AND checkpoint_id IN ({placeholders})",
-            params,
+            "DELETE FROM writes WHERE thread_id = ? AND checkpoint_id NOT IN ("
+            "SELECT checkpoint_id FROM checkpoints WHERE thread_id = ? ORDER BY checkpoint_id DESC LIMIT ?)",
+            (thread_id, thread_id, keep_last),
         )
         await cur.execute(
-            f"DELETE FROM checkpoints WHERE thread_id = ? AND checkpoint_id IN ({placeholders})",
-            params,
+            "DELETE FROM checkpoints WHERE thread_id = ? AND checkpoint_id NOT IN ("
+            "SELECT checkpoint_id FROM checkpoints WHERE thread_id = ? ORDER BY checkpoint_id DESC LIMIT ?)",
+            (thread_id, thread_id, keep_last),
         )
+        deleted = max(0, int(cur.rowcount or 0))
         await saver.conn.commit()
-        return len(obsolete)
+        return deleted
 
 
 async def prune_once(
@@ -117,59 +121,63 @@ async def prune_once(
     ttl_days: int | None = None,
     keep_last: int | None = None,
 ) -> dict[str, Any]:
-    """执行一次完整的 checkpoint 清理（孤儿/过期整链删除 + 会话内 step 裁剪）。"""
+    """执行一次完整的 checkpoint 清理（串行互斥，跳过活跃会话）。"""
     global _last_result
     eff_ttl = settings.checkpoint_ttl_days if ttl_days is None else int(ttl_days)
     eff_keep = settings.checkpoint_keep_last if keep_last is None else int(keep_last)
 
-    saver = get_checkpointer()
-    if saver is None:
+    async with _prune_lock:
+        saver = get_checkpointer()
+        if saver is None:
+            result = {
+                "enabled": False,
+                "policy": {"ttl_days": eff_ttl, "keep_last": eff_keep},
+                "stale_threads": 0,
+                "trimmed_threads": 0,
+                "deleted_steps": 0,
+                "remaining": {"threads": 0, "steps": 0, "writes": 0, "db_bytes": 0},
+            }
+            _last_result = result
+            return result
+
+        await saver.setup()
+        async with saver.lock, saver.conn.cursor() as cur:
+            await cur.execute("SELECT DISTINCT thread_id FROM checkpoints")
+            thread_ids = [str(r[0]) for r in await cur.fetchall()]
+
+        active_ids = active_interview_stream_ids()
+        candidates = [tid for tid in thread_ids if tid not in active_ids]
+
+        if db is not None:
+            stale = await _find_cleanup_targets(db, candidates, eff_ttl)
+        else:
+            async with AsyncSessionLocal() as session:
+                stale = await _find_cleanup_targets(session, candidates, eff_ttl)
+
+        for tid in stale:
+            await saver.adelete_thread(tid)
+
+        trimmed_threads = 0
+        deleted_steps = 0
+        for tid in candidates:
+            if tid in stale:
+                continue
+            removed = await _prune_thread_steps(saver, tid, eff_keep)
+            if removed > 0:
+                trimmed_threads += 1
+                deleted_steps += removed
+
+        remaining = await checkpoint_stats()
         result = {
-            "enabled": False,
+            "enabled": True,
             "policy": {"ttl_days": eff_ttl, "keep_last": eff_keep},
-            "stale_threads": 0,
-            "trimmed_threads": 0,
-            "deleted_steps": 0,
-            "remaining": {"threads": 0, "steps": 0, "writes": 0, "db_bytes": 0},
+            "stale_threads": len(stale),
+            "trimmed_threads": trimmed_threads,
+            "deleted_steps": deleted_steps,
+            "remaining": remaining,
         }
         _last_result = result
         return result
-
-    await saver.setup()
-    async with saver.lock, saver.conn.cursor() as cur:
-        await cur.execute("SELECT DISTINCT thread_id FROM checkpoints")
-        thread_ids = [str(r[0]) for r in await cur.fetchall()]
-
-    if db is not None:
-        stale = await _find_cleanup_targets(db, thread_ids, eff_ttl)
-    else:
-        async with AsyncSessionLocal() as session:
-            stale = await _find_cleanup_targets(session, thread_ids, eff_ttl)
-
-    for tid in stale:
-        await saver.adelete_thread(tid)
-
-    trimmed_threads = 0
-    deleted_steps = 0
-    for tid in thread_ids:
-        if tid in stale:
-            continue
-        removed = await _prune_thread_steps(saver, tid, eff_keep)
-        if removed > 0:
-            trimmed_threads += 1
-            deleted_steps += removed
-
-    remaining = await checkpoint_stats()
-    result = {
-        "enabled": True,
-        "policy": {"ttl_days": eff_ttl, "keep_last": eff_keep},
-        "stale_threads": len(stale),
-        "trimmed_threads": trimmed_threads,
-        "deleted_steps": deleted_steps,
-        "remaining": remaining,
-    }
-    _last_result = result
-    return result
 
 
 async def _prune_loop(interval_min: int) -> None:

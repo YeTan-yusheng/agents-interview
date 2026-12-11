@@ -93,3 +93,91 @@ async def test_checkpoint_prune_orphan_and_trim_steps(client, monkeypatch):
     assert sdata["checkpoint"]["threads"] == 1
     assert "policy" in sdata
     assert sdata["last_prune"]["deleted_steps"] == body["deleted_steps"]
+
+
+@pytest.mark.asyncio
+async def test_checkpoint_prune_ttl_completed_only_and_skips_active(client, monkeypatch):
+    from sqlalchemy import text
+    from sqlalchemy.ext.asyncio import create_async_engine
+    from app.services.interview_service import claim_interview_stream, release_interview_stream
+
+    monkeypatch.setattr(settings, "admin_usernames", "opsadmin")
+
+    async def fake_generate_question(**kwargs):
+        return "请介绍一下你的项目经验。"
+
+    monkeypatch.setattr("app.services.interview_service.generate_question", fake_generate_question)
+
+    await client.post("/api/users", json={"username": "opsadmin", "password": "password123"})
+    admin_token = (
+        await client.post("/api/users/login", json={"username": "opsadmin", "password": "password123"})
+    ).json()["access_token"]
+    headers = {"Authorization": f"Bearer {admin_token}"}
+
+    r_done = await client.post("/api/interview", json={"topic": "已完成旧会话"}, headers=headers)
+    r_live = await client.post("/api/interview", json={"topic": "进行中旧会话"}, headers=headers)
+    assert r_done.status_code == 201 and r_live.status_code == 201
+    done_id = r_done.json()["id"]
+    live_id = r_live.json()["id"]
+
+    # 直接在测试库将该两场回拨到 30 天前，并将 done_id 设为 completed
+    eng = create_async_engine(settings.test_database_url)
+    async with eng.begin() as conn:
+        await conn.execute(
+            text("UPDATE interviews SET created_at = DATE_SUB(NOW(), INTERVAL 30 DAY)")
+        )
+        await conn.execute(
+            text("UPDATE interviews SET status = 'completed' WHERE id = :iid"),
+            {"iid": done_id},
+        )
+    await eng.dispose()
+
+    # 写入一个孤儿 thread_id 并标记为活跃流，验证清理会跳过它
+    graph = get_turn_graph()
+    await graph.ainvoke(
+        {"mode": "seed", "history": [{"role": "assistant", "content": "活跃占位"}]},
+        config={"configurable": {"thread_id": "888888"}},
+    )
+    claim_interview_stream(888888)
+    try:
+        res = await client.post(
+            "/api/admin/maintenance/prune?ttl_days=7&keep_last=20",
+            headers=headers,
+        )
+    finally:
+        release_interview_stream(888888)
+
+    assert res.status_code == 200
+    body = res.json()
+    assert body["stale_threads"] == 1
+    assert body["remaining"]["threads"] == 2
+
+    # 已完成的过期会话 checkpoint 被清除，进行中会话与活跃流仍保留
+    done_state = await graph.aget_state({"configurable": {"thread_id": str(done_id)}})
+    live_state = await graph.aget_state({"configurable": {"thread_id": str(live_id)}})
+    active_state = await graph.aget_state({"configurable": {"thread_id": "888888"}})
+    assert not done_state.values
+    assert live_state.values["history"][-1]["content"] == "请介绍一下你的项目经验。"
+    assert active_state.values["history"][-1]["content"] == "活跃占位"
+
+
+@pytest.mark.asyncio
+async def test_search_auto_fallback_to_tavily(monkeypatch):
+    from app.services import search
+
+    monkeypatch.setattr(settings, "search_provider", "bing")
+    monkeypatch.setattr(settings, "bing_api_key", "")
+    monkeypatch.setattr(settings, "tavily_api_key", "tv-test-key")
+
+    called = {}
+
+    async def fake_tavily(query: str, limit: int):
+        called["query"] = query
+        called["limit"] = limit
+        return [{"title": "Tavily命中", "snippet": "ok", "url": "https://example.com"}]
+
+    monkeypatch.setattr(search, "_tavily_search", fake_tavily)
+
+    items = await search.web_search("字节跳动 面试", limit=3)
+    assert called == {"query": "字节跳动 面试", "limit": 3}
+    assert items[0]["title"] == "Tavily命中"

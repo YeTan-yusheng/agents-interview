@@ -53,6 +53,14 @@ def reset_stream_claims() -> None:
     _claimed_interviews.clear()
 
 
+def active_interview_stream_ids() -> set[str]:
+    """返回当前活跃中的会话 thread_id 集合（同时清理超时残留）。"""
+    now = time.monotonic()
+    for iid in [k for k, t in _claimed_interviews.items() if now - t > _STREAM_STALE_SEC]:
+        _claimed_interviews.pop(iid, None)
+    return {str(k) for k in _claimed_interviews}
+
+
 def serialize_interview(interview: Interview) -> InterviewOut:
     """序列化面试详情；进行中的会话不泄露逐题评分明细与复盘报告，完赛后统一返回。"""
     out = InterviewOut.model_validate(interview)
@@ -138,52 +146,56 @@ async def start_interview(db: AsyncSession, user_id: int, payload: InterviewCrea
     db.add(interview)
     await db.flush()
 
-    question = await generate_question(
-        topic=payload.topic,
-        scene_key=payload.scene,
-        round_key=first_round,
-        target=payload.company,
-        position=payload.position,
-        difficulty=payload.difficulty,
-    )
+    claim_interview_stream(interview.id)
+    try:
+        question = await generate_question(
+            topic=payload.topic,
+            scene_key=payload.scene,
+            round_key=first_round,
+            target=payload.company,
+            position=payload.position,
+            difficulty=payload.difficulty,
+        )
 
-    graph = get_turn_graph()
-    await graph.ainvoke({
-        "history": [{"role": "assistant", "content": question, "round": first_round, "is_followup": False, "probe_focus": ""}],
-        "answer": "",
-        "mode": "",
-        "scene": payload.scene,
-        "company": payload.company,
-        "position": payload.position,
-        "topic": payload.topic,
-        "difficulty": payload.difficulty,
-        "rounds": picked_rounds,
-        "current_round": first_round,
-        "round_no": 0,
-        "max_rounds": settings.max_rounds,
-        "asked_in_round": 1,
-        "followup_count": 0,
-        "ask_mode": "new",
-        "probe": None,
-        "next_action": "ask_llm",
-        "scores": [],
-        "follow_up": "",
-        "finished": False,
-        "evaluation": "",
-    }, config={"configurable": {"thread_id": str(interview.id)}})
+        graph = get_turn_graph()
+        await graph.ainvoke({
+            "history": [{"role": "assistant", "content": question, "round": first_round, "is_followup": False, "probe_focus": ""}],
+            "answer": "",
+            "mode": "",
+            "scene": payload.scene,
+            "company": payload.company,
+            "position": payload.position,
+            "topic": payload.topic,
+            "difficulty": payload.difficulty,
+            "rounds": picked_rounds,
+            "current_round": first_round,
+            "round_no": 0,
+            "max_rounds": settings.max_rounds,
+            "asked_in_round": 1,
+            "followup_count": 0,
+            "ask_mode": "new",
+            "probe": None,
+            "next_action": "ask_llm",
+            "scores": [],
+            "follow_up": "",
+            "finished": False,
+            "evaluation": "",
+        }, config={"configurable": {"thread_id": str(interview.id)}})
 
-    message = Message(
-        interview_id=interview.id,
-        role=ROLE_INTERVIEWER,
-        content=question,
-        round=first_round,
-        is_followup=False,
-        probe_focus="",
-    )
-    db.add(message)
+        message = Message(
+            interview_id=interview.id,
+            role=ROLE_INTERVIEWER,
+            content=question,
+            round=first_round,
+            is_followup=False,
+            probe_focus="",
+        )
+        db.add(message)
 
-    await db.commit()
-    await db.refresh(interview, attribute_names=["messages", "question_scores", "created_at"])
+        await db.commit()
+        await db.refresh(interview, attribute_names=["messages", "question_scores", "created_at"])
+    finally:
+        release_interview_stream(interview.id)
 
     logger.info(
         "面试开始 id=%s user_id=%s scene=%s round=%s topic=%s",

@@ -54,6 +54,8 @@ async def cached_search(query: str, limit: int = 5) -> List[Dict]:
 
 async def web_search(query: str, limit: int = 5) -> List[Dict]:
     provider = (settings.search_provider or "bing").strip().lower()
+    if provider == "bing" and not settings.bing_api_key and settings.tavily_api_key:
+        provider = "tavily"
     try:
         if provider == "bing":
             return await _bing_search(query, limit)
