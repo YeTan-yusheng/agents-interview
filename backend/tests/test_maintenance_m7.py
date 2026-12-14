@@ -181,3 +181,36 @@ async def test_search_auto_fallback_to_tavily(monkeypatch):
     items = await search.web_search("字节跳动 面试", limit=3)
     assert called == {"query": "字节跳动 面试", "limit": 3}
     assert items[0]["title"] == "Tavily命中"
+
+
+@pytest.mark.asyncio
+async def test_prune_cleans_expired_and_old_used_email_codes(client, monkeypatch):
+    from sqlalchemy import text
+    from sqlalchemy.ext.asyncio import create_async_engine
+
+    monkeypatch.setattr(settings, "admin_usernames", "opsadmin")
+    await client.post("/api/users", json={"username": "opsadmin", "password": "password123"})
+    admin_token = (
+        await client.post("/api/users/login", json={"username": "opsadmin", "password": "password123"})
+    ).json()["access_token"]
+    headers = {"Authorization": f"Bearer {admin_token}"}
+
+    eng = create_async_engine(settings.test_database_url)
+    async with eng.begin() as conn:
+        await conn.execute(
+            text(
+                "INSERT INTO email_codes (email, purpose, code_hash, expires_at, used_at, created_at) VALUES "
+                "('exp@example.com', 'register', 'h1', DATE_SUB(NOW(), INTERVAL 5 MINUTE), NULL, DATE_SUB(NOW(), INTERVAL 15 MINUTE)), "
+                "('used@example.com', 'reset', 'h2', DATE_ADD(NOW(), INTERVAL 5 MINUTE), DATE_SUB(NOW(), INTERVAL 9 MINUTE), DATE_SUB(NOW(), INTERVAL 10 MINUTE)), "
+                "('keep@example.com', 'register', 'h3', DATE_ADD(NOW(), INTERVAL 10 MINUTE), NULL, NOW())"
+            )
+        )
+
+    res = await client.post("/api/admin/maintenance/prune", headers=headers)
+    assert res.status_code == 200
+    assert res.json()["deleted_email_codes"] == 2
+
+    async with eng.connect() as conn:
+        emails = (await conn.execute(text("SELECT email FROM email_codes"))).scalars().all()
+    await eng.dispose()
+    assert emails == ["keep@example.com"]

@@ -31,17 +31,17 @@ router = APIRouter(prefix="/users", tags=["users"])
 
 def _check_login_throttle(ip: str, account: str) -> tuple[str, str]:
     ip_key = f"login:ip:{ip}"
-    acc_key = f"login:acc:{account.strip().lower()}"
+    acc_ip_key = f"login:acc_ip:{account.strip().lower()}:{ip}"
     window = float(settings.auth_rate_window_sec)
     limit = settings.auth_rate_max_attempts
-    for key in (ip_key, acc_key):
-        retry_after = throttle.blocked_for(key, limit=limit, window_sec=window)
+    for key, cap in ((ip_key, limit * 3), (acc_ip_key, limit)):
+        retry_after = throttle.blocked_for(key, limit=cap, window_sec=window)
         if retry_after > 0:
             raise HTTPException(
                 status_code=429,
                 detail=f"登录尝试过多，请 {int(retry_after) + 1} 秒后再试",
             )
-    return ip_key, acc_key
+    return ip_key, acc_ip_key
 
 
 @router.get("/config", response_model=AuthConfigOut, summary="获取认证公开配置")
@@ -127,17 +127,16 @@ async def login(
     db: AsyncSession = Depends(get_db),
 ) -> TokenOut:
     """登录用户，支持用户名或邮箱登录，返回访问令牌"""
-    ip_key, acc_key = _check_login_throttle(get_client_ip(request), payload.username)
+    ip_key, acc_ip_key = _check_login_throttle(get_client_ip(request), payload.username)
     try:
         user = await user_service.verify_login(db, payload.username, payload.password)
     except InvalidCredentialsError:
         throttle.record(ip_key)
-        throttle.record(acc_key)
+        throttle.record(acc_ip_key)
         raise
     except EmailUnverifiedError:
         raise
-    throttle.clear(ip_key)
-    throttle.clear(acc_key)
+    throttle.clear(acc_ip_key)
     return TokenOut(access_token=create_access_token(user.id, user.token_epoch))
 
 
@@ -153,15 +152,14 @@ async def login_for_token(
     db: AsyncSession = Depends(get_db),
 ) -> TokenOut:
     """与/login接口相同，但按 OAuth2 规范接收表单字段，专供 Swagger Authorize 调用。"""
-    ip_key, acc_key = _check_login_throttle(get_client_ip(request), form.username)
+    ip_key, acc_ip_key = _check_login_throttle(get_client_ip(request), form.username)
     try:
         user = await user_service.verify_login(db, form.username, form.password)
     except InvalidCredentialsError:
         throttle.record(ip_key)
-        throttle.record(acc_key)
+        throttle.record(acc_ip_key)
         raise
-    throttle.clear(ip_key)
-    throttle.clear(acc_key)
+    throttle.clear(acc_ip_key)
     return TokenOut(access_token=create_access_token(user.id, user.token_epoch))
 
 

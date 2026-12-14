@@ -201,3 +201,30 @@ async def test_interview_quota_and_admin_whitelist(client, monkeypatch):
     assert stats.status_code == 200
     assert stats.json()["users"] == 2
     assert stats.json()["interviews"] == 1
+
+
+@pytest.mark.asyncio
+async def test_login_throttle_does_not_lock_other_ip(client, monkeypatch):
+    from app.api import users as users_api
+
+    monkeypatch.setattr(settings, "auth_rate_max_attempts", 3)
+    monkeypatch.setattr(settings, "auth_rate_window_sec", 60)
+
+    await client.post("/api/users", json={"username": "victim", "password": "password123"})
+
+    current_ip = "10.0.0.1"
+    monkeypatch.setattr(users_api, "get_client_ip", lambda _req: current_ip)
+
+    # 攻击者 IP 连续输错 3 次密码
+    for _ in range(3):
+        bad = await client.post("/api/users/login", json={"username": "victim", "password": "wrong"})
+        assert bad.status_code == 401
+
+    # 攻击者 IP 即使输对也被 429 拦截
+    blocked = await client.post("/api/users/login", json={"username": "victim", "password": "password123"})
+    assert blocked.status_code == 429
+
+    # 真实号主从另一个 IP 登录不受影响
+    current_ip = "10.0.0.2"
+    ok = await client.post("/api/users/login", json={"username": "victim", "password": "password123"})
+    assert ok.status_code == 200

@@ -6,13 +6,14 @@ import logging
 import os
 from typing import Any
 
-from sqlalchemy import func, select, text
+from sqlalchemy import and_, delete, func, or_, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.agents.interview_graph import get_checkpointer
 from app.core.config import settings
 from app.core.db import AsyncSessionLocal
 from app.models.interview import Interview, STATUS_COMPLETED
+from app.models.user import EmailCode
 from app.services.interview_service import active_interview_stream_ids
 
 logger = logging.getLogger(__name__)
@@ -116,6 +117,24 @@ async def _prune_thread_steps(saver, thread_id: str, keep_last: int) -> int:
         return deleted
 
 
+async def prune_email_codes(db: AsyncSession) -> int:
+    """清理已过期或已核销且超出重发冷却期的邮箱验证码记录。"""
+    cooldown = max(int(settings.email_code_resend_seconds), 60)
+    res = await db.execute(
+        delete(EmailCode).where(
+            or_(
+                EmailCode.expires_at < func.now(),
+                and_(
+                    EmailCode.used_at.is_not(None),
+                    EmailCode.created_at < func.timestampadd(text("SECOND"), -cooldown, func.now()),
+                ),
+            )
+        )
+    )
+    await db.commit()
+    return max(0, int(res.rowcount or 0))
+
+
 async def prune_once(
     db: AsyncSession | None = None,
     ttl_days: int | None = None,
@@ -135,6 +154,7 @@ async def prune_once(
                 "stale_threads": 0,
                 "trimmed_threads": 0,
                 "deleted_steps": 0,
+                "deleted_email_codes": 0,
                 "remaining": {"threads": 0, "steps": 0, "writes": 0, "db_bytes": 0},
             }
             _last_result = result
@@ -150,9 +170,11 @@ async def prune_once(
 
         if db is not None:
             stale = await _find_cleanup_targets(db, candidates, eff_ttl)
+            deleted_email_codes = await prune_email_codes(db)
         else:
             async with AsyncSessionLocal() as session:
                 stale = await _find_cleanup_targets(session, candidates, eff_ttl)
+                deleted_email_codes = await prune_email_codes(session)
 
         for tid in stale:
             await saver.adelete_thread(tid)
@@ -174,6 +196,7 @@ async def prune_once(
             "stale_threads": len(stale),
             "trimmed_threads": trimmed_threads,
             "deleted_steps": deleted_steps,
+            "deleted_email_codes": deleted_email_codes,
             "remaining": remaining,
         }
         _last_result = result
@@ -186,10 +209,11 @@ async def _prune_loop(interval_min: int) -> None:
         try:
             res = await prune_once()
             logger.info(
-                "checkpoint prune: 清理会话 %s 个，裁剪会话 %s 个（%s 步），剩余 %s 步",
+                "checkpoint prune: 清理会话 %s 个，裁剪会话 %s 个（%s 步），清理验证码 %s 条，剩余 %s 步",
                 res["stale_threads"],
                 res["trimmed_threads"],
                 res["deleted_steps"],
+                res["deleted_email_codes"],
                 res["remaining"].get("steps", 0),
             )
         except asyncio.CancelledError:
