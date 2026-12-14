@@ -164,3 +164,65 @@ async def test_multiturn_followup_next_round_and_question_scores_hidden_until_fi
     assert detail3["report"] is not None
     assert len(detail3["question_scores"]) == 3
     assert [qs["round"] for qs in detail3["question_scores"]] == ["hr", "hr", "tech"]
+
+
+async def test_default_max_rounds_allows_multi_round_progression(client, monkeypatch):
+    """不覆盖 settings.max_rounds：默认上限应足以覆盖双轮多次追问并顺利切入第二轮。"""
+    assert settings.max_rounds >= 20
+
+    main_model = GenericFakeChatModel(
+        messages=iter(
+            [
+                AIMessage(content="HR 第一题：请做自我介绍。"),
+                AIMessage(content="能说说你上一份工作的核心产出吗？"),
+                AIMessage(content="为什么考虑更换新的平台？"),
+                AIMessage(content="好的，下面进入技术面：请介绍 Redis 的过期淘汰策略。"),
+                AIMessage(content="那惰性删除和定期删除各有什么优缺点？"),
+            ]
+        )
+    )
+    fast_model = GenericFakeChatModel(
+        messages=iter(
+            [
+                AIMessage(content='{"summary": "偏简略", "dimensions": [{"dimension": "沟通表达", "score": 74, "comment": "ok"}]}'),
+                AIMessage(content='{"has_practice": false, "has_data": false, "has_tradeoff": false, "action": "followup", "reason": "追问产出", "focus": "项目细节", "angle": "问产出"}'),
+                AIMessage(content='{"summary": "较清晰", "dimensions": [{"dimension": "沟通表达", "score": 76, "comment": "ok"}]}'),
+                AIMessage(content='{"has_practice": true, "has_data": false, "has_tradeoff": false, "action": "next_question", "reason": "换一题", "focus": "无", "angle": ""}'),
+                AIMessage(content='{"summary": "动机明确", "dimensions": [{"dimension": "求职动机", "score": 84, "comment": "ok"}]}'),
+                AIMessage(content='{"has_practice": true, "has_data": true, "has_tradeoff": true, "action": "next_round", "reason": "进入技术面", "focus": "无", "angle": ""}'),
+                AIMessage(content='{"summary": "回答准确", "dimensions": [{"dimension": "技术深度", "score": 82, "comment": "ok"}]}'),
+                AIMessage(content='{"has_practice": true, "has_data": false, "has_tradeoff": false, "action": "followup", "reason": "深挖机制", "focus": "技术深度", "angle": "问删除策略"}'),
+            ]
+        )
+    )
+    monkeypatch.setattr(interview_service, "get_model", lambda: main_model)
+    monkeypatch.setattr(interview_graph, "get_model", lambda: main_model)
+    monkeypatch.setattr(llm_mod, "get_model", lambda: main_model)
+    monkeypatch.setattr(llm_mod, "get_fast_model", lambda: fast_model)
+
+    await client.post("/api/users", json={"username": "bob_multi", "password": "password123"})
+    login = await client.post("/api/users/login", json={"username": "bob_multi", "password": "password123"})
+    headers = {"Authorization": f"Bearer {login.json()['access_token']}"}
+
+    start = await client.post(
+        "/api/interview",
+        json={"scene": "job", "company": "美团", "difficulty": "standard", "rounds": ["hr", "tech"]},
+        headers=headers,
+    )
+    assert start.status_code == 201
+    iid = start.json()["id"]
+
+    for ans in [
+        "我叫张三，做后端三年。",
+        "主导了订单服务改造，吞吐提升一倍。",
+        "希望在更大规模的系统上深耕。",
+        "Redis 支持 volatile-lru、allkeys-lru 等策略。",
+    ]:
+        resp = await client.post(f"/api/interview/{iid}/answer", json={"content": ans}, headers=headers)
+        assert resp.status_code == 200
+
+    detail = (await client.get(f"/api/interview/{iid}", headers=headers)).json()
+    assert detail["status"] == "ongoing"
+    assert detail["current_round"] == "tech"
+    assert detail["messages"][-1]["round"] == "tech"
+    assert detail["messages"][-1]["is_followup"] is True

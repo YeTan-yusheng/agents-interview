@@ -40,8 +40,8 @@ class Settings(BaseSettings):
     speech_base_url: str = "https://dashscope.aliyuncs.com/compatible-mode/v1"
     asr_model: str = "qwen3-omni-flash"
     tts_model: str = "qwen3-tts-flash"
-    # 最大轮数
-    max_rounds: int = 3
+    # 单场最大总回答次数安全上限（0 表示关闭硬截断，完全由导演 Agent 按各轮题数推进）
+    max_rounds: int = 24
 
     # 账号安全、配额与管理员白名单
     admin_usernames: str = ""
